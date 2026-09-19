@@ -33,9 +33,9 @@ def test_results_ledger_has_exact_epic_header():
     assert ledger.read_text().rstrip("\n") == EXPECTED_HEADER
 
 
-def test_validate_ledger_rejects_legacy_val_bpb_schema(tmp_path):
+def test_validate_ledger_rejects_legacy_schema(tmp_path):
     ledger = tmp_path / "results.tsv"
-    ledger.write_text("commit\tval_bpb\tmemory_gb\tstatus\tdescription\n")
+    ledger.write_text("commit\tlegacy_metric\tmemory_gb\tstatus\tdescription\n")
 
     problems = train.validate_ledger(ledger)
 
