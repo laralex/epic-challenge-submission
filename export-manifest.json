@@ -1,0 +1,80 @@
+{
+  "files": [
+    {
+      "path": ".gitignore",
+      "sha256": "ae202239b6e124c6e59a5f54304f2a4cc64dead5e0cb16f8ffe936fa8e2723fb",
+      "size": 73
+    },
+    {
+      "path": ".python-version",
+      "sha256": "7b55f8e67b5623c4bef3fa691288da9437d79d3aba156de48d481db32ac7d16d",
+      "size": 5
+    },
+    {
+      "path": "LICENSE",
+      "sha256": "0de02737c90dff4adb0a145cbc4360b89c0d68b38e1f4aaae33614b48acca143",
+      "size": 1087
+    },
+    {
+      "path": "README.md",
+      "sha256": "25dce3bcaa62f36c0fc0bd964b416b1310ff2fe7b3acad650e3a31090bf8e90a",
+      "size": 1242
+    },
+    {
+      "path": "epic_acquire.py",
+      "sha256": "36da74daae22b448b74c2d66d1a6c568e9e663bf68b79fb1f59fd48ec9b51ffe",
+      "size": 10445
+    },
+    {
+      "path": "prepare.py",
+      "sha256": "02a77932cb0dedb18fb25d99bf8cf4d4fcc30e9e012047f9f91c04794aef5229",
+      "size": 5594
+    },
+    {
+      "path": "pyproject.toml",
+      "sha256": "51f77dd94119e88b1ef2b3d4b6119bde8736dfd7fd69b1d1ca91859a0cab8b0b",
+      "size": 489
+    },
+    {
+      "path": "results.tsv",
+      "sha256": "62668a727efff4405b986e98b73058eff89ba85246ffcdaac88f79d16ae9ec50",
+      "size": 155
+    },
+    {
+      "path": "sources.json",
+      "sha256": "dac63ee887b0e8e6f6e92f1609cdb6c7b97acb2b5db49eea09cd760ff5e8cbef",
+      "size": 2402
+    },
+    {
+      "path": "tests/test_download.py",
+      "sha256": "1ff5b272ab886801e75b035138da37bed0151e0558ffc09f38d9ce06a4fd0ecf",
+      "size": 4769
+    },
+    {
+      "path": "tests/test_manifest.py",
+      "sha256": "f19ab88e8e49bb258db98dcfca504ade13a4285a34b4459c304cffce1fcb596c",
+      "size": 3979
+    },
+    {
+      "path": "tests/test_prepare_cli.py",
+      "sha256": "a4c3bdac4953d553e54d6bbb3078b2cb584bd251d48e2ea82a8d92592bb79f2e",
+      "size": 2794
+    },
+    {
+      "path": "tests/test_train_readiness.py",
+      "sha256": "f94a8c8e42117541cff7948dfc16e313cbc3a52be026b2d8f11b65d25de7ce6a",
+      "size": 1328
+    },
+    {
+      "path": "train.py",
+      "sha256": "ebe7ba542888836d8e521df0f3905dea49b8ed1ef55273a1277fcd0fc209d02a",
+      "size": 2158
+    },
+    {
+      "path": "uv.lock",
+      "sha256": "647c7484de7518ce2a28bb93359f4de0c0dfec3310bcd2f2faf4252d093a2b37",
+      "size": 162241
+    }
+  ],
+  "schema_version": 1
+}

@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from epic_acquire import load_manifest, resolve_data_root, verify_file
+from prepare import MANIFEST_PATH, PROJECT_DIR, source_catalog, source_destination
+
+
+LEDGER_COLUMNS = (
+    "timestamp",
+    "run_id",
+    "commit",
+    "manifest_sha256",
+    "species",
+    "split",
+    "config",
+    "seed",
+    "auprc",
+    "spearman",
+    "runtime_seconds",
+    "peak_memory_gb",
+    "status",
+    "hypothesis",
+    "conclusion",
+    "output_sha256",
+)
+LEDGER_HEADER = "\t".join(LEDGER_COLUMNS)
+
+
+def validate_ledger(path: Path) -> list[str]:
+    if not path.is_file():
+        return ["results.tsv is missing"]
+    first_line = path.read_text().splitlines()[0] if path.stat().st_size else ""
+    if first_line != LEDGER_HEADER:
+        return ["results.tsv has an unexpected header"]
+    return []
+
+
+def check_training_readiness(data_root: Path) -> list[str]:
+    manifest = load_manifest(MANIFEST_PATH)
+    problems = []
+    for key, source in source_catalog(manifest).items():
+        destination = source_destination(data_root, key, source)
+        verification = verify_file(destination, source)
+        if verification.status != "verified":
+            problems.append(f"{key}: {verification.status} ({destination})")
+    return problems
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    if argv:
+        print("train.py does not accept options during the setup milestone", file=sys.stderr)
+        return 2
+
+    data_root = resolve_data_root(PROJECT_DIR)
+    problems = check_training_readiness(data_root)
+    problems.extend(validate_ledger(PROJECT_DIR / "results.tsv"))
+    if problems:
+        print("EPIC training setup is not ready:", file=sys.stderr)
+        for problem in problems:
+            print(f"- {problem}", file=sys.stderr)
+        print("Run `uv run prepare.py download --all --yes`, then `uv run prepare.py verify`.", file=sys.stderr)
+        return 1
+
+    print("EPIC inputs are verified. The first modelling baseline is the next milestone.", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

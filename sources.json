@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "zenodo": {
+    "concept_doi": "10.5281/zenodo.22285753",
+    "record_id": 22285754,
+    "metadata_url": "https://zenodo.org/api/records/22285754",
+    "files": [
+      {
+        "name": "ASM119413v2.tgz",
+        "url": "https://zenodo.org/api/records/22285754/files/ASM119413v2.tgz/content",
+        "size": 2038452266,
+        "checksum_algorithm": "md5",
+        "checksum": "108050274a2370f095ad508d62f5cde4"
+      },
+      {
+        "name": "Ofas_2.0.tgz",
+        "url": "https://zenodo.org/api/records/22285754/files/Ofas_2.0.tgz/content",
+        "size": 1328743435,
+        "checksum_algorithm": "md5",
+        "checksum": "c785a4b14346501d77e22ff645c511e9"
+      },
+      {
+        "name": "cgigas_uk_roslin_v1.tgz",
+        "url": "https://zenodo.org/api/records/22285754/files/cgigas_uk_roslin_v1.tgz/content",
+        "size": 847246043,
+        "checksum_algorithm": "md5",
+        "checksum": "661e2c4d4e0378eddbb46bdc555110ef"
+      },
+      {
+        "name": "genome_metrics.json",
+        "url": "https://zenodo.org/api/records/22285754/files/genome_metrics.json/content",
+        "size": 7138,
+        "checksum_algorithm": "md5",
+        "checksum": "9b83ada6be89837d6b9f4fe7fd141218"
+      },
+      {
+        "name": "ilPloInte3.2.tgz",
+        "url": "https://zenodo.org/api/records/22285754/files/ilPloInte3.2.tgz/content",
+        "size": 463151104,
+        "checksum_algorithm": "md5",
+        "checksum": "b0317e9e686699089665616d3b87d3fa"
+      },
+      {
+        "name": "jaNemVect1.1.tgz",
+        "url": "https://zenodo.org/api/records/22285754/files/jaNemVect1.1.tgz/content",
+        "size": 303967377,
+        "checksum_algorithm": "md5",
+        "checksum": "733dccb6393a3c07b6e0d7ffaed3686f"
+      },
+      {
+        "name": "sSquSuc5.hap2.tgz",
+        "url": "https://zenodo.org/api/records/22285754/files/sSquSuc5.hap2.tgz/content",
+        "size": 2428357702,
+        "checksum_algorithm": "md5",
+        "checksum": "3e4ae5b2f8f45b3a41d78b4c87eed5d2"
+      }
+    ]
+  },
+  "scorer": {
+    "repository": "https://github.com/autosome-ru/EPIC_scoring",
+    "commit": "cddf9045e7f0563092a270f42174b0b46ecf1b20",
+    "archive_url": "https://github.com/autosome-ru/EPIC_scoring/archive/cddf9045e7f0563092a270f42174b0b46ecf1b20.tar.gz",
+    "size": 11455,
+    "sha256": "e1b633a397f1ebb26b80cea283d69d3639bb4fad758b89b9f4ecb6f8563c1910"
+  }
+}
