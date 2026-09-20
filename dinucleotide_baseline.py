@@ -313,6 +313,41 @@ def fit_kmer_signal_rates(
     return rates
 
 
+def fit_kmer_replicate_support_rates(
+    sequences: dict[str, np.ndarray],
+    template_path: Path,
+    positive_paths: list[Path],
+    *,
+    k: int,
+) -> np.ndarray:
+    if not positive_paths:
+        raise ValueError("at least one replicate is required")
+    category_count = 4**k
+    totals = _fit_kmer_totals(sequences, template_path, k=k)
+    supports = np.zeros(category_count, dtype=np.int64)
+    for positive_path in positive_paths:
+        replicate_sites: set[tuple[str, int, str]] = set()
+        for chrom, start, stop, strand in _bed_rows(positive_path):
+            if stop <= start:
+                raise ValueError(f"positive interval must be non-empty: {chrom}:{start}-{stop}")
+            replicate_sites.update((chrom, position, strand) for position in range(start, stop))
+        for chrom, position, strand in replicate_sites:
+            try:
+                code = int(kmer_codes(sequences[chrom], position, position + 1, strand, k=k)[0])
+            except KeyError as error:
+                raise ValueError(f"positive site references unknown sequence {chrom!r}") from error
+            if code < category_count:
+                supports[code] += 1
+
+    denominators = totals * len(positive_paths)
+    return np.divide(
+        supports,
+        denominators,
+        out=np.zeros(category_count, dtype=np.float64),
+        where=denominators != 0,
+    )
+
+
 def _normalized_dense_ranks(values: np.ndarray) -> np.ndarray:
     unique_values, inverse = np.unique(values, return_inverse=True)
     if unique_values.size == 1:
@@ -549,6 +584,33 @@ def run_rank_fused_kmer_baseline(
         k=k,
     )
     rates = fuse_kmer_rates(occurrence_rates, signal_rates)
+    line_count = write_kmer_predictions(
+        sequences,
+        participants / "template.test.bed.gz",
+        rates,
+        output_path,
+        k=k,
+    )
+    return BaselineResult(rates=rates, line_count=line_count)
+
+
+def run_replicate_support_kmer_baseline(
+    dataset_dir: Path,
+    output_path: Path,
+    *,
+    k: int,
+) -> BaselineResult:
+    participants = dataset_dir / "for_participants"
+    sequences = load_fasta(dataset_dir / "genome" / "genome.fa.gz")
+    rates = fit_kmer_replicate_support_rates(
+        sequences,
+        participants / "template.train.bed.gz",
+        [
+            participants / "csRNA-r1-train.bed.gz",
+            participants / "csRNA-r2-train.bed.gz",
+        ],
+        k=k,
+    )
     line_count = write_kmer_predictions(
         sequences,
         participants / "template.test.bed.gz",

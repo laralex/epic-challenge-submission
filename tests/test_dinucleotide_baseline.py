@@ -7,6 +7,7 @@ from dinucleotide_baseline import (
     dinucleotide_codes,
     encode_sequence,
     fit_dinucleotide_rates,
+    fit_kmer_replicate_support_rates,
     fit_kmer_signal_rates,
     fuse_kmer_rates,
     kmer_codes,
@@ -15,6 +16,7 @@ from dinucleotide_baseline import (
     run_dinucleotide_baseline,
     run_kmer_baseline,
     run_rank_fused_kmer_baseline,
+    run_replicate_support_kmer_baseline,
     run_smoothed_kmer_baseline,
     smooth_kmer_rates,
     write_predictions,
@@ -98,6 +100,31 @@ def test_fit_signal_rates_pool_replicate_counts_and_expand_intervals(tmp_path):
     )
 
     assert rates[1] == 0.4
+    assert rates[6] == 1.0
+
+
+def test_fit_replicate_support_caps_each_replicate_at_one_vote_per_site(tmp_path):
+    template = tmp_path / "template.bed.gz"
+    with gzip.open(template, "wt") as output:
+        output.write("chr1\t1\t4\t.\t0\t+\n")
+
+    replicate1 = tmp_path / "replicate1.bed.gz"
+    with gzip.open(replicate1, "wt") as output:
+        output.write("chr1\t2\t4\t.\t8\t+\n")
+        output.write("chr1\t3\t4\t.\t8\t+\n")
+
+    replicate2 = tmp_path / "replicate2.bed.gz"
+    with gzip.open(replicate2, "wt") as output:
+        output.write("chr1\t3\t4\t.\t50\t+\n")
+
+    rates = fit_kmer_replicate_support_rates(
+        {"chr1": encode_sequence(b"AACG")},
+        template,
+        [replicate1, replicate2],
+        k=2,
+    )
+
+    assert rates[1] == 0.5
     assert rates[6] == 1.0
 
 
@@ -207,3 +234,14 @@ def test_run_baseline_uses_official_nematostella_layout(tmp_path):
     assert np.all((0 <= fused.rates) & (fused.rates <= 1))
     with gzip.open(fused_path, "rt") as predictions:
         assert predictions.read() == "0.00000\n1.00000\n"
+
+    replicate_support_path = tmp_path / "replicate-support.txt.gz"
+    replicate_support = run_replicate_support_kmer_baseline(
+        dataset,
+        replicate_support_path,
+        k=3,
+    )
+
+    assert replicate_support.rates.shape == (64,)
+    with gzip.open(replicate_support_path, "rt") as predictions:
+        assert predictions.read() == "0.00000\n0.50000\n"
