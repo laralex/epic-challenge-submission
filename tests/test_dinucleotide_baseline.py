@@ -3,6 +3,7 @@ import gzip
 import numpy as np
 
 from dinucleotide_baseline import (
+    KmerStatistics,
     dinucleotide_codes,
     encode_sequence,
     fit_dinucleotide_rates,
@@ -10,6 +11,8 @@ from dinucleotide_baseline import (
     load_fasta,
     run_dinucleotide_baseline,
     run_kmer_baseline,
+    run_smoothed_kmer_baseline,
+    smooth_kmer_rates,
     write_predictions,
 )
 
@@ -26,6 +29,20 @@ def test_trinucleotide_codes_follow_transcriptional_orientation():
 
     assert kmer_codes(sequence, 2, 5, "+", k=3).tolist() == [1, 6, 27]
     assert kmer_codes(sequence, 0, 3, "-", k=3).tolist() == [47, 27, 6]
+
+
+def test_smoothing_backs_off_to_the_suffix_kmer_rate():
+    statistics = KmerStatistics(
+        totals=np.full(16, 100, dtype=np.int64),
+        positives=np.zeros(16, dtype=np.int64),
+    )
+    parent_rates = np.asarray([0.1, 0.2, 0.3, 0.4])
+
+    rates = smooth_kmer_rates(statistics, parent_rates, alpha=100)
+
+    assert rates[0] == 0.05
+    assert rates[5] == 0.1
+    assert rates[14] == 0.15
 
 
 def test_fit_rates_deduplicates_positive_sites_across_replicates(tmp_path):
@@ -123,4 +140,13 @@ def test_run_baseline_uses_official_nematostella_layout(tmp_path):
     assert trinucleotide.rates.shape == (64,)
     assert trinucleotide.rates[1] == 1.0
     with gzip.open(trinucleotide_path, "rt") as predictions:
+        assert predictions.read() == "0.00000\n1.00000\n"
+
+    smoothed_path = tmp_path / "smoothed.txt.gz"
+    smoothed = run_smoothed_kmer_baseline(dataset, smoothed_path, k=3, alpha=2)
+
+    assert smoothed.rates.shape == (64,)
+    assert smoothed.rates[1] == 1.0
+    assert smoothed.rates[6] == 2 / 3
+    with gzip.open(smoothed_path, "rt") as predictions:
         assert predictions.read() == "0.00000\n1.00000\n"

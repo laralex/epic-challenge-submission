@@ -14,6 +14,37 @@ class BaselineResult:
     line_count: int
 
 
+@dataclass(frozen=True)
+class KmerStatistics:
+    totals: np.ndarray
+    positives: np.ndarray
+
+    @property
+    def rates(self) -> np.ndarray:
+        return np.divide(
+            self.positives,
+            self.totals,
+            out=np.zeros_like(self.totals, dtype=np.float64),
+            where=self.totals != 0,
+        )
+
+
+def smooth_kmer_rates(
+    statistics: KmerStatistics,
+    parent_rates: np.ndarray,
+    *,
+    alpha: float,
+) -> np.ndarray:
+    if alpha <= 0:
+        raise ValueError("alpha must be positive")
+    if statistics.totals.shape != statistics.positives.shape:
+        raise ValueError("totals and positives must have the same shape")
+    if statistics.totals.size != parent_rates.size * 4:
+        raise ValueError("parent rates must contain the suffix categories")
+    prior = parent_rates[np.arange(statistics.totals.size) % parent_rates.size]
+    return (statistics.positives + alpha * prior) / (statistics.totals + alpha)
+
+
 def encode_sequence(sequence: bytes) -> np.ndarray:
     lookup = np.full(256, 255, dtype=np.uint8)
     for code, bases in enumerate((b"Aa", b"Cc", b"Gg", b"Tt")):
@@ -187,7 +218,7 @@ def fit_dinucleotide_rates(
     )
 
 
-def fit_kmer_rates(
+def fit_kmer_statistics(
     sequences: dict[str, np.ndarray],
     template_path: Path,
     positive_paths: list[Path],
@@ -220,12 +251,22 @@ def fit_kmer_rates(
         if code < category_count:
             positives[code] += 1
 
-    return np.divide(
-        positives,
-        totals,
-        out=np.zeros(category_count, dtype=np.float64),
-        where=totals != 0,
-    )
+    return KmerStatistics(totals=totals, positives=positives)
+
+
+def fit_kmer_rates(
+    sequences: dict[str, np.ndarray],
+    template_path: Path,
+    positive_paths: list[Path],
+    *,
+    k: int,
+) -> np.ndarray:
+    return fit_kmer_statistics(
+        sequences,
+        template_path,
+        positive_paths,
+        k=k,
+    ).rates
 
 
 def write_predictions(
@@ -333,6 +374,44 @@ def run_kmer_baseline(dataset_dir: Path, output_path: Path, *, k: int) -> Baseli
         ],
         k=k,
     )
+    line_count = write_kmer_predictions(
+        sequences,
+        participants / "template.test.bed.gz",
+        rates,
+        output_path,
+        k=k,
+    )
+    return BaselineResult(rates=rates, line_count=line_count)
+
+
+def run_smoothed_kmer_baseline(
+    dataset_dir: Path,
+    output_path: Path,
+    *,
+    k: int,
+    alpha: float,
+) -> BaselineResult:
+    if k < 3:
+        raise ValueError("smoothed k-mer baseline requires k >= 3")
+    participants = dataset_dir / "for_participants"
+    sequences = load_fasta(dataset_dir / "genome" / "genome.fa.gz")
+    positive_paths = [
+        participants / "csRNA-r1-train.bed.gz",
+        participants / "csRNA-r2-train.bed.gz",
+    ]
+    child = fit_kmer_statistics(
+        sequences,
+        participants / "template.train.bed.gz",
+        positive_paths,
+        k=k,
+    )
+    parent_rates = fit_kmer_rates(
+        sequences,
+        participants / "template.train.bed.gz",
+        positive_paths,
+        k=k - 1,
+    )
+    rates = smooth_kmer_rates(child, parent_rates, alpha=alpha)
     line_count = write_kmer_predictions(
         sequences,
         participants / "template.test.bed.gz",

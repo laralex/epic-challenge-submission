@@ -95,3 +95,21 @@ def test_train_runs_dinucleotide_baseline_command(tmp_path, capsys):
 
     assert code == 0
     assert len(json.loads(capsys.readouterr().out)["rates"]) == 64
+
+    smoothed = tmp_path / "smoothed.txt.gz"
+    code = train.main(
+        [
+            "smoothed-kmer-baseline",
+            "--k",
+            "3",
+            "--alpha",
+            "2",
+            "--dataset-dir",
+            str(dataset),
+            "--output",
+            str(smoothed),
+        ]
+    )
+
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["alpha"] == 2.0
