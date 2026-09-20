@@ -313,6 +313,22 @@ def fit_kmer_signal_rates(
     return rates
 
 
+def _normalized_dense_ranks(values: np.ndarray) -> np.ndarray:
+    unique_values, inverse = np.unique(values, return_inverse=True)
+    if unique_values.size == 1:
+        return np.full(values.shape, 0.5, dtype=np.float64)
+    return inverse.astype(np.float64) / (unique_values.size - 1)
+
+
+def fuse_kmer_rates(occurrence_rates: np.ndarray, signal_rates: np.ndarray) -> np.ndarray:
+    if occurrence_rates.shape != signal_rates.shape:
+        raise ValueError("occurrence and signal rates must have the same shape")
+    return (
+        _normalized_dense_ranks(occurrence_rates)
+        + _normalized_dense_ranks(signal_rates)
+    ) / 2
+
+
 def fit_kmer_rates(
     sequences: dict[str, np.ndarray],
     template_path: Path,
@@ -498,6 +514,41 @@ def run_count_weighted_kmer_baseline(
         ],
         k=k,
     )
+    line_count = write_kmer_predictions(
+        sequences,
+        participants / "template.test.bed.gz",
+        rates,
+        output_path,
+        k=k,
+    )
+    return BaselineResult(rates=rates, line_count=line_count)
+
+
+def run_rank_fused_kmer_baseline(
+    dataset_dir: Path,
+    output_path: Path,
+    *,
+    k: int,
+) -> BaselineResult:
+    participants = dataset_dir / "for_participants"
+    sequences = load_fasta(dataset_dir / "genome" / "genome.fa.gz")
+    signal_paths = [
+        participants / "csRNA-r1-train.bed.gz",
+        participants / "csRNA-r2-train.bed.gz",
+    ]
+    occurrence_rates = fit_kmer_rates(
+        sequences,
+        participants / "template.train.bed.gz",
+        signal_paths,
+        k=k,
+    )
+    signal_rates = fit_kmer_signal_rates(
+        sequences,
+        participants / "template.train.bed.gz",
+        signal_paths,
+        k=k,
+    )
+    rates = fuse_kmer_rates(occurrence_rates, signal_rates)
     line_count = write_kmer_predictions(
         sequences,
         participants / "template.test.bed.gz",

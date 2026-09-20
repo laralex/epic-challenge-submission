@@ -8,11 +8,13 @@ from dinucleotide_baseline import (
     encode_sequence,
     fit_dinucleotide_rates,
     fit_kmer_signal_rates,
+    fuse_kmer_rates,
     kmer_codes,
     load_fasta,
     run_count_weighted_kmer_baseline,
     run_dinucleotide_baseline,
     run_kmer_baseline,
+    run_rank_fused_kmer_baseline,
     run_smoothed_kmer_baseline,
     smooth_kmer_rates,
     write_predictions,
@@ -97,6 +99,15 @@ def test_fit_signal_rates_pool_replicate_counts_and_expand_intervals(tmp_path):
 
     assert rates[1] == 0.4
     assert rates[6] == 1.0
+
+
+def test_fusion_averages_dense_category_ranks():
+    occurrence = np.asarray([0.1, 0.2, 0.2, 0.4])
+    signal = np.asarray([0.9, 0.1, 0.4, 0.4])
+
+    fused = fuse_kmer_rates(occurrence, signal)
+
+    np.testing.assert_allclose(fused, [0.5, 0.25, 0.5, 0.75])
 
 
 def test_write_predictions_preserves_template_order_and_format(tmp_path):
@@ -187,4 +198,12 @@ def test_run_baseline_uses_official_nematostella_layout(tmp_path):
     assert count_weighted.rates.shape == (64,)
     assert count_weighted.rates.max() == 1.0
     with gzip.open(count_weighted_path, "rt") as predictions:
+        assert predictions.read() == "0.00000\n1.00000\n"
+
+    fused_path = tmp_path / "rank-fused.txt.gz"
+    fused = run_rank_fused_kmer_baseline(dataset, fused_path, k=3)
+
+    assert fused.rates.shape == (64,)
+    assert np.all((0 <= fused.rates) & (fused.rates <= 1))
+    with gzip.open(fused_path, "rt") as predictions:
         assert predictions.read() == "0.00000\n1.00000\n"
