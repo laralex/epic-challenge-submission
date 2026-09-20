@@ -16,14 +16,19 @@
       "size": 1087
     },
     {
+      "path": "METHOD.md",
+      "sha256": "326c9821acc6fdcf1b57ca2dd9bfd2e6e8a239e1196b5ead43f3b5e0a0caafdb",
+      "size": 2305
+    },
+    {
       "path": "README.md",
-      "sha256": "ba73112aff0f0d3f1884f58d08b9c3a8320bb1395f2c497d74fbf6bbf75b83ba",
-      "size": 2768
+      "sha256": "32f2b04483c3102c759efcf50b903484e489e0c548a6372d0cc01b9015dac623",
+      "size": 2619
     },
     {
       "path": "dinucleotide_baseline.py",
-      "sha256": "bc2bd875b70c7de0b562c4e47ef219806d5776558cee23eb151027d34885a5b5",
-      "size": 22445
+      "sha256": "69630ad02be31ff525a56c08e7fe34fb40c8601cdcf9a307be281ff3798337fc",
+      "size": 22644
     },
     {
       "path": "epic_acquire.py",
@@ -42,8 +47,8 @@
     },
     {
       "path": "results.tsv",
-      "sha256": "62668a727efff4405b986e98b73058eff89ba85246ffcdaac88f79d16ae9ec50",
-      "size": 155
+      "sha256": "e93caa0031986cb2f9e7d3999a81adbd3adcda5b79a73cd30c30e254d2646bdf",
+      "size": 3681
     },
     {
       "path": "sources.json",
@@ -51,9 +56,14 @@
       "size": 2402
     },
     {
+      "path": "submission.py",
+      "sha256": "36ee0f6148bd769b913dc31de98e691a4b0b702abfb39af2ee2545c0b29e3b04",
+      "size": 7241
+    },
+    {
       "path": "tests/test_dinucleotide_baseline.py",
-      "sha256": "b06a23d96e1fec2ba9d3ba616cb1df6aa29b0bd019fc65414a2087dd83b5d800",
-      "size": 8906
+      "sha256": "8a646b5937389599e64aca02660867165fa5f622c5bb6fff2bcd3b55dfb306dd",
+      "size": 9420
     },
     {
       "path": "tests/test_download.py",
@@ -69,6 +79,11 @@
       "path": "tests/test_prepare_cli.py",
       "sha256": "a4c3bdac4953d553e54d6bbb3078b2cb584bd251d48e2ea82a8d92592bb79f2e",
       "size": 2794
+    },
+    {
+      "path": "tests/test_submission.py",
+      "sha256": "8b0d0c1216ab3b576e63e624a929148078b4eecf93d2fc5443f297eb30e69639",
+      "size": 4769
     },
     {
       "path": "tests/test_train_readiness.py",

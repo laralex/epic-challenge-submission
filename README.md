@@ -1,6 +1,6 @@
 # EPIC reproduction
 
-Reproducible environment for training and pinned-weight inference in the EPIC transcription-initiation challenge.
+Reproducible training, inference, validation, and submission packaging for the EPIC transcription-initiation challenge.
 
 ## Setup
 
@@ -21,41 +21,45 @@ uv run prepare.py verify
 
 By default, source archives are stored in a `data/` directory beside this repository. Set `EPIC_DATA_ROOT` to use another external location. Competition data and trained weights are not stored in Git.
 
-## Training and pinned weights
+## Canonical solution
 
 ```bash
 uv run train.py
-mkdir -p ../data/extracted ../data/runs/dinucleotide-baseline
-tar -xzf ../data/downloads/jaNemVect1.1.tgz -C ../data/extracted
-uv run train.py dinucleotide-baseline \
-  --dataset-dir ../data/extracted/jaNemVect1.1 \
-  --output ../data/runs/dinucleotide-baseline/nematostella.predictions.txt.gz
-uv run train.py kmer-baseline --k 3 \
-  --dataset-dir ../data/extracted/jaNemVect1.1 \
-  --output ../data/runs/trinucleotide-screen/nematostella.predictions.txt.gz
-uv run train.py smoothed-kmer-baseline --k 6 --alpha 8192 \
-  --dataset-dir ../data/extracted/jaNemVect1.1 \
-  --output ../data/runs/kmer-backoff-screen/nematostella.predictions.txt.gz
-uv run train.py count-weighted-kmer-baseline --k 6 \
-  --dataset-dir ../data/extracted/jaNemVect1.1 \
-  --output ../data/runs/count-weighted-kmer/nematostella.predictions.txt.gz
-uv run train.py rank-fused-kmer-baseline --k 6 \
-  --dataset-dir ../data/extracted/jaNemVect1.1 \
-  --output ../data/runs/dual-objective-kmer/nematostella.predictions.txt.gz
-uv run train.py replicate-support-kmer-baseline --k 6 \
-  --dataset-dir ../data/extracted/jaNemVect1.1 \
-  --output ../data/runs/replicate-support-kmer/nematostella.predictions.txt.gz
-uv run train.py replicate-consensus-kmer-baseline --k 6 \
-  --dataset-dir ../data/extracted/jaNemVect1.1 \
-  --output ../data/runs/replicate-consensus-kmer/nematostella.predictions.txt.gz
 ```
 
-The no-argument command verifies all pinned inputs. The baseline commands fit pooled positive-site rates for strand-oriented k-mers on the complete Nematostella training contigs and stream predictions in official template order. The canonical learned-model configuration, pinned-weight manifest, and inference command will be added when the first learned candidate is promoted. Each future manifest will identify external artifacts by immutable version and checksum.
+The no-argument command verifies all pinned inputs. The retained solution fits the positive-site rate of each strand-oriented 6-mer independently for each species, using the union of the two released csRNA training replicates. It has no external weights and uses no external biological data. On the complete Nematostella evaluation set it reached AUPRC `0.0017726155` and positive-site Spearman `0.0898256898`, improving both official metrics over the organizer's dinucleotide sanity baseline. See `METHOD.md` and `results.tsv` for details.
+
+## Build challenge submissions
+
+After all pinned downloads verify, one command extracts the five scored datasets, fits the canonical model, streams predictions in official template order, validates every gzip member and value, checks exact assembly-specific line counts, and writes SHA-256 hashes:
+
+```bash
+uv run submission.py
+```
+
+The command produces:
+
+```text
+data/submissions/hexanucleotide-k6/
+├── ASM119413v2.predictions.txt.gz
+├── Ofas_2.0.predictions.txt.gz
+├── cgigas_uk_roslin_v1.predictions.txt.gz
+├── ilPloInte3.2.predictions.txt.gz
+├── sSquSuc5.hap2.predictions.txt.gz
+└── submission-manifest.json
+```
+
+Each `.txt.gz` file is uploaded separately under the matching assembly/species in the EPIC workspace. Preserve `submission-manifest.json` with the submission record; it identifies the canonical configuration, exact line counts, filenames, and compressed-file checksums. To regenerate only selected assemblies, repeat `--assembly`, for example:
+
+```bash
+uv run submission.py --assembly ilPloInte3.2 --assembly cgigas_uk_roslin_v1
+```
 
 ## Verification
 
 ```bash
 uv run pytest -q
+uv run sync_public.py --destination ../reproduction --check
 ```
 
 The EPIC dataset is subject to the organizers' data-usage agreement and must not be redistributed outside the registered team.

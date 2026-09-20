@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gzip
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, TextIO
@@ -165,6 +166,22 @@ def _open_text(path: Path) -> TextIO:
     if path.suffix == ".gz":
         return gzip.open(path, "rt")
     return path.open()
+
+
+def find_csrna_replicate_paths(participants: Path) -> tuple[Path, Path]:
+    pattern = re.compile(r"^csRNA(?:-.+)?-r([12])-train\.bed\.gz$")
+    matches: dict[int, list[Path]] = {1: [], 2: []}
+    for path in participants.glob("csRNA*-train.bed.gz"):
+        match = pattern.fullmatch(path.name)
+        if match is not None:
+            matches[int(match.group(1))].append(path)
+    for replicate, paths in matches.items():
+        if len(paths) != 1:
+            raise ValueError(
+                f"expected exactly one filtered csRNA r{replicate} training BED in "
+                f"{participants}, found {len(paths)}"
+            )
+    return matches[1][0], matches[2][0]
 
 
 def _bed_rows(path: Path) -> Iterable[tuple[str, int, int, str]]:
@@ -462,10 +479,7 @@ def run_dinucleotide_baseline(dataset_dir: Path, output_path: Path) -> BaselineR
     rates = fit_dinucleotide_rates(
         sequences,
         participants / "template.train.bed.gz",
-        [
-            participants / "csRNA-r1-train.bed.gz",
-            participants / "csRNA-r2-train.bed.gz",
-        ],
+        find_csrna_replicate_paths(participants),
     )
     line_count = write_predictions(
         sequences,
@@ -484,10 +498,7 @@ def run_kmer_baseline(dataset_dir: Path, output_path: Path, *, k: int) -> Baseli
     rates = fit_kmer_rates(
         sequences,
         participants / "template.train.bed.gz",
-        [
-            participants / "csRNA-r1-train.bed.gz",
-            participants / "csRNA-r2-train.bed.gz",
-        ],
+        find_csrna_replicate_paths(participants),
         k=k,
     )
     line_count = write_kmer_predictions(
@@ -511,10 +522,7 @@ def run_smoothed_kmer_baseline(
         raise ValueError("smoothed k-mer baseline requires k >= 3")
     participants = dataset_dir / "for_participants"
     sequences = load_fasta(dataset_dir / "genome" / "genome.fa.gz")
-    positive_paths = [
-        participants / "csRNA-r1-train.bed.gz",
-        participants / "csRNA-r2-train.bed.gz",
-    ]
+    positive_paths = find_csrna_replicate_paths(participants)
     child = fit_kmer_statistics(
         sequences,
         participants / "template.train.bed.gz",
@@ -549,10 +557,7 @@ def run_count_weighted_kmer_baseline(
     rates = fit_kmer_signal_rates(
         sequences,
         participants / "template.train.bed.gz",
-        [
-            participants / "csRNA-r1-train.bed.gz",
-            participants / "csRNA-r2-train.bed.gz",
-        ],
+        find_csrna_replicate_paths(participants),
         k=k,
     )
     line_count = write_kmer_predictions(
@@ -573,10 +578,7 @@ def run_rank_fused_kmer_baseline(
 ) -> BaselineResult:
     participants = dataset_dir / "for_participants"
     sequences = load_fasta(dataset_dir / "genome" / "genome.fa.gz")
-    signal_paths = [
-        participants / "csRNA-r1-train.bed.gz",
-        participants / "csRNA-r2-train.bed.gz",
-    ]
+    signal_paths = find_csrna_replicate_paths(participants)
     occurrence_rates = fit_kmer_rates(
         sequences,
         participants / "template.train.bed.gz",
@@ -611,10 +613,7 @@ def run_replicate_support_kmer_baseline(
     rates = fit_kmer_replicate_support_rates(
         sequences,
         participants / "template.train.bed.gz",
-        [
-            participants / "csRNA-r1-train.bed.gz",
-            participants / "csRNA-r2-train.bed.gz",
-        ],
+        find_csrna_replicate_paths(participants),
         k=k,
     )
     line_count = write_kmer_predictions(
@@ -635,10 +634,7 @@ def run_replicate_consensus_kmer_baseline(
 ) -> BaselineResult:
     participants = dataset_dir / "for_participants"
     sequences = load_fasta(dataset_dir / "genome" / "genome.fa.gz")
-    positive_paths = [
-        participants / "csRNA-r1-train.bed.gz",
-        participants / "csRNA-r2-train.bed.gz",
-    ]
+    positive_paths = find_csrna_replicate_paths(participants)
     occurrence_rates = fit_kmer_rates(
         sequences,
         participants / "template.train.bed.gz",

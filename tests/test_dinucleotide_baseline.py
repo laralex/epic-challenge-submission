@@ -267,3 +267,17 @@ def test_run_baseline_uses_official_nematostella_layout(tmp_path):
     assert replicate_consensus.rates.shape == (64,)
     with gzip.open(replicate_consensus_path, "rt") as predictions:
         assert predictions.read() == "0.00000\n0.75000\n"
+
+    (participants / "csRNA-r1-train.bed.gz").rename(
+        participants / "csRNA-Kidney-r1-train.bed.gz"
+    )
+    (participants / "csRNA-r2-train.bed.gz").rename(
+        participants / "csRNA-Kidney-r2-train.bed.gz"
+    )
+    tissue_named_path = tmp_path / "tissue-named.txt.gz"
+
+    tissue_named = run_kmer_baseline(dataset, tissue_named_path, k=3)
+
+    assert tissue_named.line_count == 2
+    with gzip.open(tissue_named_path, "rt") as predictions:
+        assert predictions.read() == "0.00000\n1.00000\n"
