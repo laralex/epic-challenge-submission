@@ -25,9 +25,17 @@ By default, source archives are stored in a `data/` directory beside this reposi
 
 ```bash
 uv run train.py
+mkdir -p ../data/extracted ../data/runs/dinucleotide-baseline
+tar -xzf ../data/downloads/jaNemVect1.1.tgz -C ../data/extracted
+uv run train.py dinucleotide-baseline \
+  --dataset-dir ../data/extracted/jaNemVect1.1 \
+  --output ../data/runs/dinucleotide-baseline/nematostella.predictions.txt.gz
+uv run train.py kmer-baseline --k 3 \
+  --dataset-dir ../data/extracted/jaNemVect1.1 \
+  --output ../data/runs/trinucleotide-screen/nematostella.predictions.txt.gz
 ```
 
-During the setup milestone this command verifies inputs and stops before training. The canonical training configuration, pinned-weight manifest, and inference command will be added when the first candidate is promoted. Each future manifest will identify external artifacts by immutable version and checksum.
+The no-argument command verifies all pinned inputs. The baseline commands fit pooled positive-site rates for strand-oriented k-mers on the complete Nematostella training contigs and stream predictions in official template order. The canonical learned-model configuration, pinned-weight manifest, and inference command will be added when the first learned candidate is promoted. Each future manifest will identify external artifacts by immutable version and checksum.
 
 ## Verification
 

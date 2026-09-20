@@ -1,3 +1,5 @@
+import gzip
+import json
 from pathlib import Path
 
 import train
@@ -29,8 +31,10 @@ def test_readiness_reports_every_missing_source(monkeypatch, tmp_path):
 
 def test_results_ledger_has_exact_epic_header():
     ledger = Path(train.__file__).parent / "results.tsv"
+    lines = ledger.read_text().splitlines()
 
-    assert ledger.read_text().rstrip("\n") == EXPECTED_HEADER
+    assert lines[0] == EXPECTED_HEADER
+    assert all(len(line.split("\t")) == 16 for line in lines[1:])
 
 
 def test_validate_ledger_rejects_legacy_schema(tmp_path):
@@ -40,3 +44,54 @@ def test_validate_ledger_rejects_legacy_schema(tmp_path):
     problems = train.validate_ledger(ledger)
 
     assert problems == ["results.tsv has an unexpected header"]
+
+
+def test_train_runs_dinucleotide_baseline_command(tmp_path, capsys):
+    dataset = tmp_path / "jaNemVect1.1"
+    participants = dataset / "for_participants"
+    genome = dataset / "genome"
+    participants.mkdir(parents=True)
+    genome.mkdir()
+
+    with gzip.open(genome / "genome.fa.gz", "wb") as output:
+        output.write(b">chr1\nAACG\n")
+    with gzip.open(participants / "template.train.bed.gz", "wt") as output:
+        output.write("chr1\t1\t4\t.\t0\t+\n")
+        output.write("chr1\t0\t3\t.\t0\t-\n")
+    with gzip.open(participants / "template.test.bed.gz", "wt") as output:
+        output.write("chr1\t1\t3\t.\t0\t+\n")
+    with gzip.open(participants / "csRNA-r1-train.bed.gz", "wt") as output:
+        output.write("chr1\t2\t3\t.\t1\t+\n")
+    with gzip.open(participants / "csRNA-r2-train.bed.gz", "wt") as output:
+        output.write("chr1\t3\t4\t.\t1\t+\n")
+
+    predictions = tmp_path / "predictions.txt.gz"
+    code = train.main(
+        [
+            "dinucleotide-baseline",
+            "--dataset-dir",
+            str(dataset),
+            "--output",
+            str(predictions),
+        ]
+    )
+
+    assert code == 0
+    assert predictions.is_file()
+    assert '"line_count": 2' in capsys.readouterr().out
+
+    trinucleotide = tmp_path / "trinucleotide.txt.gz"
+    code = train.main(
+        [
+            "kmer-baseline",
+            "--k",
+            "3",
+            "--dataset-dir",
+            str(dataset),
+            "--output",
+            str(trinucleotide),
+        ]
+    )
+
+    assert code == 0
+    assert len(json.loads(capsys.readouterr().out)["rates"]) == 64
