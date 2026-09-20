@@ -7,8 +7,10 @@ from dinucleotide_baseline import (
     dinucleotide_codes,
     encode_sequence,
     fit_dinucleotide_rates,
+    fit_kmer_signal_rates,
     kmer_codes,
     load_fasta,
+    run_count_weighted_kmer_baseline,
     run_dinucleotide_baseline,
     run_kmer_baseline,
     run_smoothed_kmer_baseline,
@@ -71,6 +73,30 @@ def test_fit_rates_deduplicates_positive_sites_across_replicates(tmp_path):
     expected[6] = 0.5
     expected[11] = 1.0
     np.testing.assert_allclose(rates, expected)
+
+
+def test_fit_signal_rates_pool_replicate_counts_and_expand_intervals(tmp_path):
+    template = tmp_path / "template.bed.gz"
+    with gzip.open(template, "wt") as output:
+        output.write("chr1\t1\t4\t.\t0\t+\n")
+
+    replicate1 = tmp_path / "replicate1.bed.gz"
+    with gzip.open(replicate1, "wt") as output:
+        output.write("chr1\t2\t4\t.\t2\t+\n")
+
+    replicate2 = tmp_path / "replicate2.bed.gz"
+    with gzip.open(replicate2, "wt") as output:
+        output.write("chr1\t3\t4\t.\t3\t+\n")
+
+    rates = fit_kmer_signal_rates(
+        {"chr1": encode_sequence(b"AACG")},
+        template,
+        [replicate1, replicate2],
+        k=2,
+    )
+
+    assert rates[1] == 0.4
+    assert rates[6] == 1.0
 
 
 def test_write_predictions_preserves_template_order_and_format(tmp_path):
@@ -149,4 +175,16 @@ def test_run_baseline_uses_official_nematostella_layout(tmp_path):
     assert smoothed.rates[1] == 1.0
     assert smoothed.rates[6] == 2 / 3
     with gzip.open(smoothed_path, "rt") as predictions:
+        assert predictions.read() == "0.00000\n1.00000\n"
+
+    count_weighted_path = tmp_path / "count-weighted.txt.gz"
+    count_weighted = run_count_weighted_kmer_baseline(
+        dataset,
+        count_weighted_path,
+        k=3,
+    )
+
+    assert count_weighted.rates.shape == (64,)
+    assert count_weighted.rates.max() == 1.0
+    with gzip.open(count_weighted_path, "rt") as predictions:
         assert predictions.read() == "0.00000\n1.00000\n"

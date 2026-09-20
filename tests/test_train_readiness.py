@@ -113,3 +113,19 @@ def test_train_runs_dinucleotide_baseline_command(tmp_path, capsys):
 
     assert code == 0
     assert json.loads(capsys.readouterr().out)["alpha"] == 2.0
+
+    count_weighted = tmp_path / "count-weighted.txt.gz"
+    code = train.main(
+        [
+            "count-weighted-kmer-baseline",
+            "--k",
+            "3",
+            "--dataset-dir",
+            str(dataset),
+            "--output",
+            str(count_weighted),
+        ]
+    )
+
+    assert code == 0
+    assert len(json.loads(capsys.readouterr().out)["rates"]) == 64

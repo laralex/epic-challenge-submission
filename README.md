@@ -36,6 +36,9 @@ uv run train.py kmer-baseline --k 3 \
 uv run train.py smoothed-kmer-baseline --k 6 --alpha 8192 \
   --dataset-dir ../data/extracted/jaNemVect1.1 \
   --output ../data/runs/kmer-backoff-screen/nematostella.predictions.txt.gz
+uv run train.py count-weighted-kmer-baseline --k 6 \
+  --dataset-dir ../data/extracted/jaNemVect1.1 \
+  --output ../data/runs/count-weighted-kmer/nematostella.predictions.txt.gz
 ```
 
 The no-argument command verifies all pinned inputs. The baseline commands fit pooled positive-site rates for strand-oriented k-mers on the complete Nematostella training contigs and stream predictions in official template order. The canonical learned-model configuration, pinned-weight manifest, and inference command will be added when the first learned candidate is promoted. Each future manifest will identify external artifacts by immutable version and checksum.

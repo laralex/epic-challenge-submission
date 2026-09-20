@@ -176,6 +176,15 @@ def _bed_rows(path: Path) -> Iterable[tuple[str, int, int, str]]:
             yield fields[0], int(fields[1]), int(fields[2]), fields[5]
 
 
+def _bed_signal_rows(path: Path) -> Iterable[tuple[str, int, int, float, str]]:
+    with _open_text(path) as rows:
+        for line_number, line in enumerate(rows, start=1):
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) < 6:
+                raise ValueError(f"{path}:{line_number}: expected six BED fields")
+            yield fields[0], int(fields[1]), int(fields[2]), float(fields[4]), fields[5]
+
+
 def _site_code(sequence: np.ndarray, position: int, strand: str) -> int:
     return int(dinucleotide_codes(sequence, position, position + 1, strand)[0])
 
@@ -224,16 +233,9 @@ def fit_kmer_statistics(
     positive_paths: list[Path],
     *,
     k: int,
-) -> np.ndarray:
+) -> KmerStatistics:
     category_count = 4**k
-    totals = np.zeros(category_count, dtype=np.int64)
-    for chrom, start, stop, strand in _bed_rows(template_path):
-        try:
-            sequence = sequences[chrom]
-        except KeyError as error:
-            raise ValueError(f"template references unknown sequence {chrom!r}") from error
-        codes = kmer_codes(sequence, start, stop, strand, k=k)
-        totals += np.bincount(codes[codes < category_count], minlength=category_count)
+    totals = _fit_kmer_totals(sequences, template_path, k=k)
 
     positive_sites: set[tuple[str, int, str]] = set()
     for positive_path in positive_paths:
@@ -252,6 +254,63 @@ def fit_kmer_statistics(
             positives[code] += 1
 
     return KmerStatistics(totals=totals, positives=positives)
+
+
+def _fit_kmer_totals(
+    sequences: dict[str, np.ndarray],
+    template_path: Path,
+    *,
+    k: int,
+) -> np.ndarray:
+    category_count = 4**k
+    totals = np.zeros(category_count, dtype=np.int64)
+    for chrom, start, stop, strand in _bed_rows(template_path):
+        try:
+            sequence = sequences[chrom]
+        except KeyError as error:
+            raise ValueError(f"template references unknown sequence {chrom!r}") from error
+        codes = kmer_codes(sequence, start, stop, strand, k=k)
+        totals += np.bincount(codes[codes < category_count], minlength=category_count)
+    return totals
+
+
+def fit_kmer_signal_rates(
+    sequences: dict[str, np.ndarray],
+    template_path: Path,
+    signal_paths: list[Path],
+    *,
+    k: int,
+) -> np.ndarray:
+    category_count = 4**k
+    totals = _fit_kmer_totals(sequences, template_path, k=k)
+    signals = np.zeros(category_count, dtype=np.float64)
+    for signal_path in signal_paths:
+        for chrom, start, stop, signal, strand in _bed_signal_rows(signal_path):
+            if stop <= start:
+                raise ValueError(f"signal interval must be non-empty: {chrom}:{start}-{stop}")
+            if signal < 0:
+                raise ValueError(f"signal must be non-negative: {chrom}:{start}-{stop}")
+            try:
+                codes = kmer_codes(sequences[chrom], start, stop, strand, k=k)
+            except KeyError as error:
+                raise ValueError(f"signal site references unknown sequence {chrom!r}") from error
+            valid_codes = codes[codes < category_count]
+            signals += np.bincount(
+                valid_codes,
+                weights=np.full(valid_codes.size, signal),
+                minlength=category_count,
+            )
+
+    rates = np.divide(
+        signals,
+        totals,
+        out=np.zeros_like(signals),
+        where=totals != 0,
+    )
+    maximum = rates.max(initial=0.0)
+    if maximum > 0:
+        rates /= maximum
+    return rates
 
 
 def fit_kmer_rates(
@@ -412,6 +471,33 @@ def run_smoothed_kmer_baseline(
         k=k - 1,
     )
     rates = smooth_kmer_rates(child, parent_rates, alpha=alpha)
+    line_count = write_kmer_predictions(
+        sequences,
+        participants / "template.test.bed.gz",
+        rates,
+        output_path,
+        k=k,
+    )
+    return BaselineResult(rates=rates, line_count=line_count)
+
+
+def run_count_weighted_kmer_baseline(
+    dataset_dir: Path,
+    output_path: Path,
+    *,
+    k: int,
+) -> BaselineResult:
+    participants = dataset_dir / "for_participants"
+    sequences = load_fasta(dataset_dir / "genome" / "genome.fa.gz")
+    rates = fit_kmer_signal_rates(
+        sequences,
+        participants / "template.train.bed.gz",
+        [
+            participants / "csRNA-r1-train.bed.gz",
+            participants / "csRNA-r2-train.bed.gz",
+        ],
+        k=k,
+    )
     line_count = write_kmer_predictions(
         sequences,
         participants / "template.test.bed.gz",
