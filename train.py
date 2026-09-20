@@ -11,6 +11,7 @@ from dinucleotide_baseline import (
     run_dinucleotide_baseline,
     run_kmer_baseline,
     run_rank_fused_kmer_baseline,
+    run_replicate_consensus_kmer_baseline,
     run_replicate_support_kmer_baseline,
     run_smoothed_kmer_baseline,
 )
@@ -196,6 +197,30 @@ def _run_replicate_support_kmer_command(argv: Sequence[str]) -> int:
     return 0
 
 
+def _run_replicate_consensus_kmer_command(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(description="Run a replicate-consensus EPIC k-mer baseline.")
+    parser.add_argument("--k", type=int, choices=range(2, 7), required=True)
+    parser.add_argument("--dataset-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    result = run_replicate_consensus_kmer_baseline(
+        args.dataset_dir,
+        args.output,
+        k=args.k,
+    )
+    print(
+        json.dumps(
+            {
+                "k": args.k,
+                "line_count": result.line_count,
+                "output": str(args.output),
+                "rates": result.rates.tolist(),
+            }
+        )
+    )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
@@ -212,6 +237,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_rank_fused_kmer_command(argv[1:])
         if argv[0] == "replicate-support-kmer-baseline":
             return _run_replicate_support_kmer_command(argv[1:])
+        if argv[0] == "replicate-consensus-kmer-baseline":
+            return _run_replicate_consensus_kmer_command(argv[1:])
         print(f"unknown experiment: {argv[0]}", file=sys.stderr)
         return 2
 

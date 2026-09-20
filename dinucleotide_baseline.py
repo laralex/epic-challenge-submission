@@ -364,6 +364,12 @@ def fuse_kmer_rates(occurrence_rates: np.ndarray, signal_rates: np.ndarray) -> n
     ) / 2
 
 
+def average_kmer_rates(first: np.ndarray, second: np.ndarray) -> np.ndarray:
+    if first.shape != second.shape:
+        raise ValueError("rates must have the same shape")
+    return (first + second) / 2
+
+
 def fit_kmer_rates(
     sequences: dict[str, np.ndarray],
     template_path: Path,
@@ -611,6 +617,41 @@ def run_replicate_support_kmer_baseline(
         ],
         k=k,
     )
+    line_count = write_kmer_predictions(
+        sequences,
+        participants / "template.test.bed.gz",
+        rates,
+        output_path,
+        k=k,
+    )
+    return BaselineResult(rates=rates, line_count=line_count)
+
+
+def run_replicate_consensus_kmer_baseline(
+    dataset_dir: Path,
+    output_path: Path,
+    *,
+    k: int,
+) -> BaselineResult:
+    participants = dataset_dir / "for_participants"
+    sequences = load_fasta(dataset_dir / "genome" / "genome.fa.gz")
+    positive_paths = [
+        participants / "csRNA-r1-train.bed.gz",
+        participants / "csRNA-r2-train.bed.gz",
+    ]
+    occurrence_rates = fit_kmer_rates(
+        sequences,
+        participants / "template.train.bed.gz",
+        positive_paths,
+        k=k,
+    )
+    support_rates = fit_kmer_replicate_support_rates(
+        sequences,
+        participants / "template.train.bed.gz",
+        positive_paths,
+        k=k,
+    )
+    rates = average_kmer_rates(occurrence_rates, support_rates)
     line_count = write_kmer_predictions(
         sequences,
         participants / "template.test.bed.gz",

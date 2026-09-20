@@ -4,6 +4,7 @@ import numpy as np
 
 from dinucleotide_baseline import (
     KmerStatistics,
+    average_kmer_rates,
     dinucleotide_codes,
     encode_sequence,
     fit_dinucleotide_rates,
@@ -16,6 +17,7 @@ from dinucleotide_baseline import (
     run_dinucleotide_baseline,
     run_kmer_baseline,
     run_rank_fused_kmer_baseline,
+    run_replicate_consensus_kmer_baseline,
     run_replicate_support_kmer_baseline,
     run_smoothed_kmer_baseline,
     smooth_kmer_rates,
@@ -137,6 +139,15 @@ def test_fusion_averages_dense_category_ranks():
     np.testing.assert_allclose(fused, [0.5, 0.25, 0.5, 0.75])
 
 
+def test_consensus_averages_occurrence_and_replicate_support_rates():
+    occurrence = np.asarray([0.0, 0.2, 0.4])
+    replicate_support = np.asarray([0.0, 0.1, 0.5])
+
+    consensus = average_kmer_rates(occurrence, replicate_support)
+
+    np.testing.assert_allclose(consensus, [0.0, 0.15, 0.45])
+
+
 def test_write_predictions_preserves_template_order_and_format(tmp_path):
     template = tmp_path / "template.bed.gz"
     with gzip.open(template, "wt") as output:
@@ -245,3 +256,14 @@ def test_run_baseline_uses_official_nematostella_layout(tmp_path):
     assert replicate_support.rates.shape == (64,)
     with gzip.open(replicate_support_path, "rt") as predictions:
         assert predictions.read() == "0.00000\n0.50000\n"
+
+    replicate_consensus_path = tmp_path / "replicate-consensus.txt.gz"
+    replicate_consensus = run_replicate_consensus_kmer_baseline(
+        dataset,
+        replicate_consensus_path,
+        k=3,
+    )
+
+    assert replicate_consensus.rates.shape == (64,)
+    with gzip.open(replicate_consensus_path, "rt") as predictions:
+        assert predictions.read() == "0.00000\n0.75000\n"
