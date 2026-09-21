@@ -19,7 +19,7 @@ uv run prepare.py download --all --yes
 uv run prepare.py verify
 ```
 
-All downloads, extracted datasets, predictions, and manifests stay inside this repository. They use the ignored `data/` directory by default. `EPIC_DATA_ROOT` may select a different location inside the repository; paths that escape the repository are rejected. Competition data and trained weights are not stored in Git.
+All downloads, extracted datasets, predictions, manifests, and uv cache files stay inside this repository. They use the ignored `data/` directory by default. `EPIC_DATA_ROOT` may select a different location inside the repository; paths that escape the repository are rejected. Competition data and trained weights are not stored in Git.
 
 ## Canonical solution
 
@@ -59,7 +59,6 @@ uv run submission.py --assembly ilPloInte3.2 --assembly cgigas_uk_roslin_v1
 
 ```bash
 uv run pytest -q
-uv run sync_public.py --destination ../reproduction --check
 ```
 
 The EPIC dataset is subject to the organizers' data-usage agreement and must not be redistributed outside the registered team.
