@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import submission
 from submission import (
     CANONICAL_K,
     CHALLENGE_ASSEMBLIES,
@@ -124,3 +125,32 @@ def test_build_submission_bundle_extracts_missing_dataset(tmp_path):
 
     assert (data_root / "extracted" / "toy" / "genome" / "genome.fa.gz").is_file()
     assert json.loads(manifest_path.read_text())["artifacts"][0]["line_count"] == 4
+
+
+def test_submission_reproduction_policy_rejects_output_outside_repository(
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    project = tmp_path / "reproduction"
+    project.mkdir()
+    (project / "data-policy.json").write_text(
+        json.dumps({"schema_version": 1, "mode": "project-local", "default": "data"})
+    )
+    monkeypatch.setattr(submission, "PROJECT_DIR", project)
+    outside = tmp_path / "outside"
+
+    code = submission.main(
+        [
+            "--data-root",
+            str(project / "data"),
+            "--output-dir",
+            str(outside),
+            "--assembly",
+            "ilPloInte3.2",
+        ]
+    )
+
+    assert code == 1
+    assert "inside the project repository" in capsys.readouterr().err
+    assert not outside.exists()

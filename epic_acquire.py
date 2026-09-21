@@ -54,14 +54,59 @@ class Verification:
     actual_checksum: str | None
 
 
-def resolve_data_root(project_dir: Path) -> Path:
+def _project_local_data_path(project_dir: Path) -> Path | None:
+    policy_path = project_dir / "data-policy.json"
+    if not policy_path.is_file():
+        return None
+    try:
+        payload = json.loads(policy_path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ManifestError(f"cannot read data policy: {error}") from error
+    if payload.get("schema_version") != 1:
+        raise ManifestError("data policy schema_version must be 1")
+    if payload.get("mode") != "project-local":
+        raise ManifestError("data policy mode must be project-local")
+    default = payload.get("default")
+    if not isinstance(default, str) or not default.strip():
+        raise ManifestError("data policy default must be a relative path")
+    default_path = Path(default)
+    if default_path.is_absolute() or ".." in default_path.parts:
+        raise ManifestError("data policy default must be a safe relative path")
+    return default_path
+
+
+def _require_inside_project(project_dir: Path, candidate: Path, label: str) -> Path:
+    candidate = candidate.resolve()
+    if candidate == project_dir or project_dir not in candidate.parents:
+        raise ManifestError(f"{label} must stay inside the project repository")
+    return candidate
+
+
+def resolve_data_root(project_dir: Path, configured: str | Path | None = None) -> Path:
     project_dir = project_dir.resolve()
+    local_default = _project_local_data_path(project_dir)
+    if configured is None:
+        configured = os.environ.get("EPIC_DATA_ROOT")
+
+    if local_default is not None:
+        if configured is None:
+            candidate = project_dir / local_default
+        else:
+            if not str(configured).strip():
+                raise ManifestError("EPIC_DATA_ROOT must not be empty")
+            configured_path = Path(configured).expanduser()
+            candidate = (
+                configured_path
+                if configured_path.is_absolute()
+                else project_dir / configured_path
+            )
+        return _require_inside_project(project_dir, candidate, "EPIC_DATA_ROOT")
+
     repository_root = project_dir.parent
-    configured = os.environ.get("EPIC_DATA_ROOT")
     if configured is None:
         candidate = repository_root / "data"
     else:
-        if not configured.strip():
+        if not str(configured).strip():
             raise ManifestError("EPIC_DATA_ROOT must not be empty")
         configured_path = Path(configured).expanduser()
         candidate = configured_path if configured_path.is_absolute() else repository_root / configured_path
@@ -70,6 +115,16 @@ def resolve_data_root(project_dir: Path) -> Path:
     if candidate == project_dir or project_dir in candidate.parents:
         raise ManifestError("EPIC_DATA_ROOT must be outside the research code tree")
     return candidate
+
+
+def resolve_write_path(project_dir: Path, path: Path, *, label: str) -> Path:
+    project_dir = project_dir.resolve()
+    if _project_local_data_path(project_dir) is None:
+        return path
+    candidate = path.expanduser()
+    if not candidate.is_absolute():
+        candidate = project_dir / candidate
+    return _require_inside_project(project_dir, candidate, label)
 
 
 def _source_file(entry: dict[str, Any]) -> SourceFile:

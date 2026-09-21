@@ -19,7 +19,7 @@ uv run prepare.py download --all --yes
 uv run prepare.py verify
 ```
 
-By default, source archives are stored in a `data/` directory beside this repository. Set `EPIC_DATA_ROOT` to use another external location. Competition data and trained weights are not stored in Git.
+All downloads, extracted datasets, predictions, and manifests stay inside this repository. They use the ignored `data/` directory by default. `EPIC_DATA_ROOT` may select a different location inside the repository; paths that escape the repository are rejected. Competition data and trained weights are not stored in Git.
 
 ## Canonical solution
 

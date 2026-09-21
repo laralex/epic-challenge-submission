@@ -19,6 +19,29 @@ def test_default_data_root_is_repository_sibling(monkeypatch, tmp_path):
     assert resolve_data_root(project) == tmp_path / "dna-hackaton" / "data"
 
 
+def test_reproduction_policy_defaults_data_root_inside_repository(monkeypatch, tmp_path):
+    project = tmp_path / "reproduction"
+    project.mkdir()
+    (project / "data-policy.json").write_text(
+        json.dumps({"schema_version": 1, "mode": "project-local", "default": "data"})
+    )
+    monkeypatch.delenv("EPIC_DATA_ROOT", raising=False)
+
+    assert resolve_data_root(project) == project / "data"
+
+
+def test_reproduction_policy_rejects_external_data_root(monkeypatch, tmp_path):
+    project = tmp_path / "reproduction"
+    project.mkdir()
+    (project / "data-policy.json").write_text(
+        json.dumps({"schema_version": 1, "mode": "project-local", "default": "data"})
+    )
+    monkeypatch.setenv("EPIC_DATA_ROOT", str(tmp_path / "global-data"))
+
+    with pytest.raises(ManifestError, match="inside the project repository"):
+        resolve_data_root(project)
+
+
 def test_relative_data_root_resolves_from_repository(monkeypatch, tmp_path):
     project = tmp_path / "dna-hackaton" / "research"
     project.mkdir(parents=True)

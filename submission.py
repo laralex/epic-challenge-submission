@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Sequence
 
 from dinucleotide_baseline import find_csrna_replicate_paths, run_kmer_baseline
-from epic_acquire import resolve_data_root
+from epic_acquire import ManifestError, resolve_data_root, resolve_write_path
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -199,16 +199,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    data_root = args.data_root or resolve_data_root(PROJECT_DIR)
-    output_dir = args.output_dir or data_root / "submissions" / "hexanucleotide-k6"
-    assemblies = tuple(args.assembly) if args.assembly else CHALLENGE_ASSEMBLIES
     try:
+        data_root = resolve_data_root(PROJECT_DIR, args.data_root)
+        requested_output = args.output_dir or data_root / "submissions" / "hexanucleotide-k6"
+        output_dir = resolve_write_path(
+            PROJECT_DIR,
+            requested_output,
+            label="submission output",
+        )
+        assemblies = tuple(args.assembly) if args.assembly else CHALLENGE_ASSEMBLIES
         manifest_path = build_submission_bundle(
             data_root,
             output_dir,
             assemblies=assemblies,
         )
-    except (SubmissionError, OSError, tarfile.TarError) as error:
+    except (ManifestError, SubmissionError, OSError, tarfile.TarError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(manifest_path)

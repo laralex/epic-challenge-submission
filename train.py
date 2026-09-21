@@ -15,7 +15,13 @@ from dinucleotide_baseline import (
     run_replicate_support_kmer_baseline,
     run_smoothed_kmer_baseline,
 )
-from epic_acquire import load_manifest, resolve_data_root, verify_file
+from epic_acquire import (
+    ManifestError,
+    load_manifest,
+    resolve_data_root,
+    resolve_write_path,
+    verify_file,
+)
 from prepare import MANIFEST_PATH, PROJECT_DIR, source_catalog, source_destination
 
 
@@ -65,6 +71,7 @@ def _run_dinucleotide_command(argv: Sequence[str]) -> int:
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    args.output = resolve_write_path(PROJECT_DIR, args.output, label="prediction output")
     result = run_dinucleotide_baseline(args.dataset_dir, args.output)
     print(
         json.dumps(
@@ -84,6 +91,7 @@ def _run_kmer_command(argv: Sequence[str]) -> int:
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    args.output = resolve_write_path(PROJECT_DIR, args.output, label="prediction output")
     result = run_kmer_baseline(args.dataset_dir, args.output, k=args.k)
     print(
         json.dumps(
@@ -105,6 +113,7 @@ def _run_smoothed_kmer_command(argv: Sequence[str]) -> int:
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    args.output = resolve_write_path(PROJECT_DIR, args.output, label="prediction output")
     result = run_smoothed_kmer_baseline(
         args.dataset_dir,
         args.output,
@@ -131,6 +140,7 @@ def _run_count_weighted_kmer_command(argv: Sequence[str]) -> int:
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    args.output = resolve_write_path(PROJECT_DIR, args.output, label="prediction output")
     result = run_count_weighted_kmer_baseline(
         args.dataset_dir,
         args.output,
@@ -155,6 +165,7 @@ def _run_rank_fused_kmer_command(argv: Sequence[str]) -> int:
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    args.output = resolve_write_path(PROJECT_DIR, args.output, label="prediction output")
     result = run_rank_fused_kmer_baseline(
         args.dataset_dir,
         args.output,
@@ -179,6 +190,7 @@ def _run_replicate_support_kmer_command(argv: Sequence[str]) -> int:
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    args.output = resolve_write_path(PROJECT_DIR, args.output, label="prediction output")
     result = run_replicate_support_kmer_baseline(
         args.dataset_dir,
         args.output,
@@ -203,6 +215,7 @@ def _run_replicate_consensus_kmer_command(argv: Sequence[str]) -> int:
     parser.add_argument("--dataset-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    args.output = resolve_write_path(PROJECT_DIR, args.output, label="prediction output")
     result = run_replicate_consensus_kmer_baseline(
         args.dataset_dir,
         args.output,
@@ -221,7 +234,7 @@ def _run_replicate_consensus_kmer_command(argv: Sequence[str]) -> int:
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _main(argv: Sequence[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
     if argv:
@@ -254,6 +267,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print("EPIC inputs are verified. The first modelling baseline is the next milestone.", file=sys.stderr)
     return 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except ManifestError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -2,8 +2,8 @@
   "files": [
     {
       "path": ".gitignore",
-      "sha256": "ae202239b6e124c6e59a5f54304f2a4cc64dead5e0cb16f8ffe936fa8e2723fb",
-      "size": 73
+      "sha256": "ced6ed4a4e904b2ad996dfb6508008eae75986e4806fdf462a3c85341aa1c80f",
+      "size": 92
     },
     {
       "path": ".python-version",
@@ -22,8 +22,13 @@
     },
     {
       "path": "README.md",
-      "sha256": "32f2b04483c3102c759efcf50b903484e489e0c548a6372d0cc01b9015dac623",
-      "size": 2619
+      "sha256": "592d08be47514780dd0f4caeabcabab51d01d87f3d579fb64b3b915bcf1e2427",
+      "size": 2739
+    },
+    {
+      "path": "data-policy.json",
+      "sha256": "7a60e4121a0e56e2774b77befbc1bc2f7180f2926297a5199bb22d7bfd4f9b99",
+      "size": 74
     },
     {
       "path": "dinucleotide_baseline.py",
@@ -32,8 +37,8 @@
     },
     {
       "path": "epic_acquire.py",
-      "sha256": "36da74daae22b448b74c2d66d1a6c568e9e663bf68b79fb1f59fd48ec9b51ffe",
-      "size": 10445
+      "sha256": "df8d6191d5cf48fe10387a14a03dd7411dc7edee0f175d77f2705b8859c0c777",
+      "size": 12775
     },
     {
       "path": "prepare.py",
@@ -42,8 +47,8 @@
     },
     {
       "path": "pyproject.toml",
-      "sha256": "51f77dd94119e88b1ef2b3d4b6119bde8736dfd7fd69b1d1ca91859a0cab8b0b",
-      "size": 489
+      "sha256": "de7eaf37105ae48ea4cdda3e90302f786dda0fa285b49e0581545e3cc4c755b1",
+      "size": 619
     },
     {
       "path": "results.tsv",
@@ -57,8 +62,8 @@
     },
     {
       "path": "submission.py",
-      "sha256": "36ee0f6148bd769b913dc31de98e691a4b0b702abfb39af2ee2545c0b29e3b04",
-      "size": 7241
+      "sha256": "d4485a13a73a3066f50b90434c5b77aa49554c8f3aa67e588823b96259d78dd7",
+      "size": 7452
     },
     {
       "path": "tests/test_dinucleotide_baseline.py",
@@ -72,28 +77,28 @@
     },
     {
       "path": "tests/test_manifest.py",
-      "sha256": "f19ab88e8e49bb258db98dcfca504ade13a4285a34b4459c304cffce1fcb596c",
-      "size": 3979
+      "sha256": "3366cdfc45e68bcd034f59e196e25a19f79ffba631f2ad712a0b69c762545051",
+      "size": 4852
     },
     {
       "path": "tests/test_prepare_cli.py",
-      "sha256": "a4c3bdac4953d553e54d6bbb3078b2cb584bd251d48e2ea82a8d92592bb79f2e",
-      "size": 2794
+      "sha256": "a67d655c87c7e20b71d46a9797243e145acca590de0fe3729549c649319157ed",
+      "size": 2968
     },
     {
       "path": "tests/test_submission.py",
-      "sha256": "8b0d0c1216ab3b576e63e624a929148078b4eecf93d2fc5443f297eb30e69639",
-      "size": 4769
+      "sha256": "b842d603906fc141bbdee0c049d30dfd64b2bffb3a787915d0a670b0b3586374",
+      "size": 5553
     },
     {
       "path": "tests/test_train_readiness.py",
-      "sha256": "89dadb082e4867421a2d435f90494adee0b7d08bed7d4e6d04d9b6acf620a78d",
-      "size": 5007
+      "sha256": "7c098e256d0592d0ddfca020687ca9246afe55a5ba9c5758ee8fd44cbd9ca4e1",
+      "size": 6778
     },
     {
       "path": "train.py",
-      "sha256": "946a2b52a2a50ce26d8749c90a0dec734bc99ecc0cdc1b7a622baee90d1c255e",
-      "size": 8623
+      "sha256": "623b3bb1180853acb5712d3a689301ba7f92b62a1078b72b0218703606ef4327",
+      "size": 9506
     },
     {
       "path": "uv.lock",

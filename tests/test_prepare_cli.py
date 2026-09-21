@@ -23,7 +23,10 @@ def zenodo_payload_from_manifest():
 
 
 def test_verify_is_offline_and_reports_missing(monkeypatch, tmp_path, capsys):
-    monkeypatch.setenv("EPIC_DATA_ROOT", str(tmp_path / "data"))
+    data_root = tmp_path / "data"
+    if not (prepare.PROJECT_DIR / "data-policy.json").is_file():
+        data_root = prepare.PROJECT_DIR.parent / "data" / "pytest" / tmp_path.name
+    monkeypatch.setenv("EPIC_DATA_ROOT", str(data_root))
 
     class ForbiddenSession:
         def get(self, *args, **kwargs):

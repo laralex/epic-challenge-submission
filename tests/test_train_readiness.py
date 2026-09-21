@@ -13,7 +13,10 @@ EXPECTED_HEADER = (
 
 
 def test_train_refuses_missing_dataset(monkeypatch, tmp_path, capsys):
-    monkeypatch.setenv("EPIC_DATA_ROOT", str(tmp_path / "data"))
+    data_root = tmp_path / "data"
+    if not (train.PROJECT_DIR / "data-policy.json").is_file():
+        data_root = train.PROJECT_DIR.parent / "data" / "pytest" / tmp_path.name
+    monkeypatch.setenv("EPIC_DATA_ROOT", str(data_root))
 
     assert train.main([]) == 1
     assert "uv run prepare.py download" in capsys.readouterr().err
@@ -177,3 +180,49 @@ def test_train_runs_dinucleotide_baseline_command(tmp_path, capsys):
 
     assert code == 0
     assert len(json.loads(capsys.readouterr().out)["rates"]) == 64
+
+
+def test_train_reproduction_policy_rejects_output_outside_repository(
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    project = tmp_path / "reproduction"
+    project.mkdir()
+    (project / "data-policy.json").write_text(
+        json.dumps({"schema_version": 1, "mode": "project-local", "default": "data"})
+    )
+    monkeypatch.setattr(train, "PROJECT_DIR", project)
+    dataset = project / "data" / "extracted" / "jaNemVect1.1"
+    participants = dataset / "for_participants"
+    genome = dataset / "genome"
+    participants.mkdir(parents=True)
+    genome.mkdir()
+    with gzip.open(genome / "genome.fa.gz", "wb") as output:
+        output.write(b">chr1\nAACG\n")
+    with gzip.open(participants / "template.train.bed.gz", "wt") as output:
+        output.write("chr1\t1\t4\t.\t0\t+\n")
+        output.write("chr1\t0\t3\t.\t0\t-\n")
+    with gzip.open(participants / "template.test.bed.gz", "wt") as output:
+        output.write("chr1\t1\t3\t.\t0\t+\n")
+    with gzip.open(participants / "csRNA-r1-train.bed.gz", "wt") as output:
+        output.write("chr1\t2\t3\t.\t1\t+\n")
+    with gzip.open(participants / "csRNA-r2-train.bed.gz", "wt") as output:
+        output.write("chr1\t3\t4\t.\t1\t+\n")
+    outside = tmp_path / "outside.predictions.txt.gz"
+
+    code = train.main(
+        [
+            "kmer-baseline",
+            "--k",
+            "6",
+            "--dataset-dir",
+            str(dataset),
+            "--output",
+            str(outside),
+        ]
+    )
+
+    assert code == 1
+    assert "inside the project repository" in capsys.readouterr().err
+    assert not outside.exists()
