@@ -1,13 +1,12 @@
 # EPIC challenge
 
-Submission for
-Eukaryotic Promoter and Transcription Initiation Prediction Challenge
-https://epic.autosome.org
+Submission for the [EPIC challenge](https://epic.autosome.org).
 
-Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
+Python 3.12 + [uv](https://docs.astral.sh/uv/). Academic research only (Puffin).
 
 ```bash
 uv sync
-uv run prepare.py    # downloads, verifies, and extracts the five archives into data/
-uv run submission.py # fits the model and writes prediction files into data/submissions/context-kmer-k6/
+uv run prepare.py    # downloads and unpacks the datasets
+uv run train.py      # trains the models, and predicts
+uv run submission.py # generates the EPIC submission archives
 ```
