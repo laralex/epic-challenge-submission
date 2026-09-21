@@ -9,6 +9,7 @@ from prepare import ASSEMBLIES, check_dataset, find_replicate_paths
 
 PROJECT_DIR = Path(__file__).resolve().parent
 K = 6
+FLANK_OFFSETS = tuple(range(-20, -5))
 
 def encode_sequence(sequence):
     lookup = np.full(256, 255, dtype=np.uint8)
@@ -78,6 +79,19 @@ def encode_kmers(sequence, start, stop, strand):
         return codes
     raise ValueError(f"unsupported strand: {strand!r}")
 
+def oriented_bases(sequence, start, stop, strand, offset):
+    positions = np.arange(start, stop)
+    coordinates = positions + offset if strand == "+" else positions - offset
+    codes = np.full(stop - start, 255, dtype=np.uint8)
+    valid = (coordinates >= 0) & (coordinates < len(sequence))
+    codes[valid] = sequence[coordinates[valid]]
+    if strand == "-":
+        valid = codes < 4
+        codes[valid] = 3 - codes[valid]
+    elif strand != "+":
+        raise ValueError(f"unsupported strand: {strand!r}")
+    return codes
+
 def open_text(path):
     return gzip.open(path, "rt") if path.suffix == ".gz" else path.open()
 
@@ -93,9 +107,10 @@ def read_bed_files(paths):
     for path in paths:
         yield from read_bed_rows(path)
 
-def fit_rates(sequences, template_path, positive_paths, dataset_name):
+def fit_model(sequences, template_path, positive_paths, dataset_name):
     category_count = 4**K
     totals = np.zeros(category_count, dtype=np.int64)
+    background = np.zeros(4, dtype=np.int64)
     background_count = sum(1 for _ in read_bed_rows(template_path))
 
     rows = tqdm(read_bed_rows(template_path), total=background_count,
@@ -107,6 +122,8 @@ def fit_rates(sequences, template_path, positive_paths, dataset_name):
             raise ValueError(f"template references unknown sequence {chrom!r}") from error
         codes = encode_kmers(sequence, start, stop, strand)
         totals += np.bincount(codes[codes < category_count], minlength=category_count)
+        bases = oriented_bases(sequence, start, stop, strand, 0)
+        background += np.bincount(bases[bases < 4], minlength=4)
 
     positive_sites = set()
     rows = tqdm(read_bed_files(positive_paths),
@@ -116,6 +133,7 @@ def fit_rates(sequences, template_path, positive_paths, dataset_name):
             raise ValueError(f"positive interval must be non-empty: {chrom}:{start}-{stop}")
         positive_sites.update((chrom, position, strand) for position in range(start, stop))
     positives = np.zeros(category_count, dtype=np.int64)
+    flank_counts = np.zeros((len(FLANK_OFFSETS), 4), dtype=np.int64)
 
     rows = tqdm(positive_sites, desc=f"{dataset_name}: Fitting positives", ascii=True)
     for chrom, position, strand in rows:
@@ -125,11 +143,20 @@ def fit_rates(sequences, template_path, positive_paths, dataset_name):
             raise ValueError(f"positive site references unknown sequence {chrom!r}") from error
         if code < category_count:
             positives[code] += 1
-    return np.divide(positives, totals, out=np.zeros(category_count, dtype=np.float64), where=totals != 0)
+        sequence = sequences[chrom]
+        for index, offset in enumerate(FLANK_OFFSETS):
+            base = int(oriented_bases(sequence, position, position + 1, strand, offset)[0])
+            if base < 4:
+                flank_counts[index, base] += 1
+    core_scores = np.log((positives + 1) / (positives.sum() + category_count))
+    core_scores -= np.log((totals + 1) / (totals.sum() + category_count))
+    positive_base_rates = (flank_counts + 1) / (flank_counts.sum(axis=1, keepdims=True) + 4)
+    background_rates = (background + 1) / (background.sum() + 4)
+    return core_scores, np.log(positive_base_rates / background_rates)
 
-def write_predictions(sequences, template_path, rates, output_path):
+def write_predictions(sequences, template_path, core_scores, flank_scores, output_path):
     category_count = 4**K
-    formatted = np.asarray([f"{value:.5f}\n".encode("ascii") for value in rates] + [b"0.00000\n"], dtype="S8")
+    formatted = np.asarray([f"{value / 100_000:.5f}\n".encode("ascii") for value in range(100_001)], dtype="S8")
     expected_lines = sum(stop - start for _, start, stop, _ in read_bed_rows(template_path))
     line_count = 0
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,8 +171,15 @@ def write_predictions(sequences, template_path, rates, output_path):
                     for chunk_start in range(start, stop, 1_000_000):
                         chunk_stop = min(chunk_start + 1_000_000, stop)
                         codes = encode_kmers(sequence, chunk_start, chunk_stop, strand)
-                        safe_codes = np.where(codes < category_count, codes, category_count)
-                        output.write(formatted[safe_codes].tobytes())
+                        scores = np.zeros(chunk_stop - chunk_start, dtype=np.float64)
+                        valid = codes < category_count
+                        scores[valid] = core_scores[codes[valid]]
+                        for index, offset in enumerate(FLANK_OFFSETS):
+                            bases = oriented_bases(sequence, chunk_start, chunk_stop, strand, offset)
+                            valid = bases < 4
+                            scores[valid] += flank_scores[index, bases[valid]]
+                        probabilities = 1 / (1 + np.exp(-np.clip(scores, -30, 30)))
+                        output.write(formatted[np.rint(probabilities * 100_000).astype(np.int32)].tobytes())
                         line_count += chunk_stop - chunk_start
                         progress.update(chunk_stop - chunk_start)
     return line_count
@@ -155,11 +189,13 @@ def run_model(dataset, output_path):
     participants = dataset / "for_participants"
     print(f"Loading {dataset_name} genome...", flush=True)
     sequences = load_fasta(dataset / "genome" / "genome.fa.gz")
-    rates = fit_rates(
+    core_scores, flank_scores = fit_model(
         sequences, participants / "template.train.bed.gz", find_replicate_paths(participants), dataset_name
     )
     print(f"Writing {dataset_name} predictions...", flush=True)
-    return write_predictions(sequences, participants / "template.test.bed.gz", rates, output_path)
+    return write_predictions(
+        sequences, participants / "template.test.bed.gz", core_scores, flank_scores, output_path
+    )
 
 def get_dataset(data_root, assembly):
     dataset = data_root / "extracted" / assembly
@@ -180,7 +216,7 @@ def generate_submission(argv=None):
         return 2
     data_root = PROJECT_DIR / "data"
     try:
-        build_submission(data_root, data_root / "submissions" / "hexanucleotide-k6")
+        build_submission(data_root, data_root / "submissions" / "context-kmer-k6")
     except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
