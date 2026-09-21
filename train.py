@@ -233,11 +233,16 @@ def write_predictions(sequences, template_path, core_scores, flank_scores, outpu
     output.flush()
     return line_count
 
-def fft_conv(x, weight, bias):
+def fft_conv(x, weight, bias, cache=None):
     length, width = x.shape[-1], weight.shape[-1]
     size = 1 << (length + width - 2).bit_length()
     spectrum = torch.fft.rfft(x, n=size)
-    kernels = torch.fft.rfft(weight.flip(-1), n=size)
+    key = (weight.data_ptr(), weight._version, size, weight.device, weight.dtype)
+    kernels = cache.get(key) if cache is not None else None
+    if kernels is None:
+        kernels = torch.fft.rfft(weight.flip(-1), n=size)
+        if cache is not None:
+            cache[key] = kernels
     result = torch.fft.irfft(torch.einsum("bif,oif->bof", spectrum, kernels), n=size)
     return result[..., width // 2:width // 2 + length] + bias[None, :, None]
 
@@ -253,14 +258,16 @@ class Puffin(nn.Module):
         self.deconv_inr = nn.ConvTranspose1d(20, 10, 15, padding=7)
         self.scaler = nn.Parameter(torch.ones(1))
         self.scaler2 = nn.Parameter(torch.ones(1))
+        self._fft_cache = {}
 
     def forward(self, x):
         features = [F.softplus(torch.cat([layer(x), layer(x.flip([1, 2])).flip([2])], 1))
                     for layer in (self.conv, self.conv_sim, self.conv_inr)]
         outputs = []
+        cache = self._fft_cache if not torch.is_grad_enabled() else None
         for feature, layer in zip(features[:2], (self.deconv, self.deconv_sim)):
             weight, bias = layer.weight[4:6], layer.bias[4:6]
-            outputs.append(fft_conv(feature, weight, bias))
+            outputs.append(fft_conv(feature, weight, bias, cache))
         inr = F.conv_transpose1d(features[2], self.deconv_inr.weight[:, 4:6], self.deconv_inr.bias[4:6], padding=7)
         return F.softplus(outputs[0] + outputs[1] + inr)
 
@@ -370,7 +377,7 @@ def fit_probe(sequences, participants, model, assembly):
         strength.fit(x[y > 0], np.log1p(y[y > 0]))
     return occurrence, strength, float(np.log1p(y.max()))
 
-def predict_chunk_scores(sequence, start, stop, model, probe, assembly):
+def predict_chunk_scores(sequence, start, stop, model, probe, assembly, selected=None):
     if probe is None:
         scores = predict_chunk(model, sequence, start, stop).astype(np.float64)
         scores /= 1 + scores
@@ -378,31 +385,42 @@ def predict_chunk_scores(sequence, start, stop, model, probe, assembly):
     occurrence, strength, upper = probe
     core = assembly == "ilPloInte3.2"
     x = puffin_features(model, sequence, start, stop, core).reshape(-1, 123 if core else 71)
+    if selected is not None:
+        x = x[selected.reshape(-1)]
     scores = occurrence.predict_proba(x)[:, 1]
     if not core:
         scores *= np.expm1(np.clip(strength.predict(x), 0, upper))
         scores /= 1 + scores
-    return np.rint(scores.reshape(2, stop - start) * 100_000).astype(np.int32)
+    scores = np.rint(scores * 100_000).astype(np.int32)
+    if selected is None:
+        return scores.reshape(2, stop - start)
+    values = np.zeros((2, stop - start), dtype=np.int32)
+    values[selected] = scores
+    return values
 
 def write_puffin(sequences, rows, model, probe, assembly, output_path):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     expected_count = sum(b - a for c, a, b, s in rows)
     output = np.lib.format.open_memmap(output_path, mode="w+", dtype=np.int32, shape=(expected_count,))
-    cache = {}
+    chunk = 15000 if probe is not None else CHUNK
+    blocks = {}
     count = 0
+    for chrom, start, stop, strand in rows:
+        for a in range(start // chunk * chunk, stop, chunk):
+            b = min(a + chunk, len(sequences[chrom]))
+            lo, hi = max(start, a), min(stop, b)
+            blocks.setdefault((chrom, a), []).append((count, int(strand == "-"), lo - a, hi - a))
+            count += hi - lo
     with tqdm(total=expected_count, desc="Writing predictions", unit="positions", ascii=True) as bar:
-        for chrom, start, stop, strand in rows:
-            for a in range(start // CHUNK * CHUNK, stop, CHUNK):
-                b = min(a + CHUNK, len(sequences[chrom]))
-                key = chrom, a
-                scores = cache.get(key)
-                if scores is None:
-                    scores = predict_chunk_scores(sequences[chrom], a, b, model, probe, assembly)
-                    cache[key] = scores
-                values = scores[int(strand == "-"), max(start, a) - a:min(stop, b) - a]
-                output[count:count + len(values)] = values
-                count += len(values)
-                bar.update(len(values))
+        for (chrom, a), segments in blocks.items():
+            b = min(a + chunk, len(sequences[chrom]))
+            selected = np.zeros((2, b - a), dtype=np.bool_)
+            for offset, strand, lo, hi in segments:
+                selected[strand, lo:hi] = True
+            scores = predict_chunk_scores(sequences[chrom], a, b, model, probe, assembly, selected)
+            for offset, strand, lo, hi in segments:
+                output[offset:offset + hi - lo] = scores[strand, lo:hi]
+                bar.update(hi - lo)
     output.flush()
     return count
 

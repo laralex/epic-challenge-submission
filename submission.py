@@ -40,7 +40,7 @@ def write_submission(predictions_path, output_path):
         raise ValueError(f"expected a one-dimensional integer prediction array: {predictions_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("wb") as raw:
-        with gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0, compresslevel=7) as output:
+        with gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0, compresslevel=8) as output:
             for start in range(0, len(predictions), CHUNK):
                 values = np.asarray(predictions[start:start + CHUNK])
                 if np.any(values < 0) or np.any(values > 100_000):
