@@ -44,7 +44,9 @@ import requests
 import torch
 from torch import nn
 import torch.nn.functional as F
+from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+from sklearn.pipeline import make_pipeline
 from tqdm import tqdm
 
 from prepare import ASSEMBLIES, check_dataset, find_replicate_paths
@@ -56,7 +58,12 @@ CHUNK = 32768
 PUFFIN_REVISION = "9bc81eb922f44556879d1d2afd4c757a1d6c291e"
 PUFFIN_SHA256 = "d8a3c4a3a67d99d43606544128498c03688cac17c3f4098987f3955e26627559"
 PROBE_CONTIGS = {
-    "ilPloInte3.2": ("NC_071315.1", "NC_071308.1", "NC_071298.1", "NC_071306.1", "NC_071314.1", "NC_071317.1"),
+    "ilPloInte3.2": (
+        "NC_071315.1", "NC_071308.1", "NC_071298.1", "NC_071306.1", "NC_071314.1", "NC_071317.1",
+        "NC_071324.2", "NC_071301.1", "NC_071318.1", "NC_071304.1", "NC_071321.1", "NC_071295.1",
+        "NC_071307.1", "NC_071320.1", "NC_071311.1", "NC_071296.1", "NC_071316.1", "NC_071297.1",
+        "NC_071294.1", "NC_071299.1", "NC_071305.1",
+    ),
     "ASM119413v2": ("NC_069004.1", "NC_068992.1", "NC_068987.1"),
 }
 
@@ -302,7 +309,7 @@ def puffin_features(model, sequence, start, stop, core=False):
         tracks += [torch.log1p(motifs[strand, :, halo:halo + length]),
                    torch.log1p(motifs[1 - strand].flip(-1)[:, halo:halo + length])]
         tracks += [x[strand, :, halo + offset:halo + length + offset]
-                   for offset in (range(-10, 6) if core else (-1, 0, 1))]
+                   for offset in (range(-100, 51) if core else (-1, 0, 1))]
         tracks += [missing[strand, :, halo:halo + length]]
         values = torch.cat(tracks, 0).T.numpy()
         result.append(values if strand == 0 else values[::-1])
@@ -327,34 +334,49 @@ def load_puffin(directory):
     model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True), strict=True)
     return model
 
-def training_samples(participants, chrom, length, rows, rng):
-    signal = np.zeros((2, length), dtype=np.float64)
+def training_samples(participants, chrom, length, rows, rng, negative_samples=60000):
+    signals = []
     for path in find_replicate_paths(participants):
+        signal = np.zeros((2, length), dtype=np.float64)
         with open_text(path) as stream:
             for line in stream:
                 c, a, b, _, count, strand = line.split()[:6]
                 if c == chrom:
                     signal[int(strand == "-"), int(a):int(b)] += float(count)
-    truth = np.concatenate([signal[int(s == "-"), a:b] for c, a, b, s in rows])
+        signals.append(signal)
+    replicate_values = [np.concatenate([signal[int(s == "-"), a:b] for c, a, b, s in rows]) for signal in signals]
+    truth = replicate_values[0] + replicate_values[1]
     indices = np.sort(np.concatenate([rng.choice(v, min(limit, len(v)), replace=False)
-        for v, limit in ((np.flatnonzero(truth > 0), 30000), (np.flatnonzero(truth == 0), 60000))]))
+        for v, limit in ((np.flatnonzero(truth > 0), 30000), (np.flatnonzero(truth == 0), negative_samples))]))
     lengths = np.array([b - a for c, a, b, s in rows])
     boundaries = np.concatenate(([0], np.cumsum(lengths)))
     intervals = np.searchsorted(boundaries[1:], indices, side="right")
     positions = np.array([a for c, a, b, s in rows])[intervals] + indices - boundaries[intervals]
     strands = np.array([s == "-" for c, a, b, s in rows], dtype=np.int8)[intervals]
-    return positions, strands, truth[indices]
+    replicated = (replicate_values[0][indices] > 0) & (replicate_values[1][indices] > 0)
+    return positions, strands, truth[indices], replicated
+
+def calculate_sample_weights(counts, replicated):
+    weights = np.ones(len(counts))
+    positive = counts > 0
+    weights[positive] = np.log1p(counts[positive])
+    weights[positive] /= weights[positive].mean()
+    weights[positive] *= 1 + 2 * replicated[positive]
+    weights[positive] /= weights[positive].mean()
+    return weights
 
 def fit_probe(sequences, participants, model, assembly):
     rows = list(read_bed_rows(participants / "template.train.bed.gz"))
     core = assembly == "ilPloInte3.2"
     if not set(PROBE_CONTIGS[assembly]) <= {c for c, a, b, s in rows}:
         raise ValueError("missing probe training contigs")
-    rng, all_x, all_y = np.random.default_rng(0), [], []
+    rng, all_x, all_y, all_replicated = np.random.default_rng(0), [], [], []
     for chrom in tqdm(PROBE_CONTIGS[assembly], desc=f"{assembly}: Training probe", ascii=True):
         selected = [r for r in rows if r[0] == chrom]
-        positions, strands, y = training_samples(participants, chrom, len(sequences[chrom]), selected, rng)
-        x = np.empty((len(y), 123 if core else 71), dtype=np.float32)
+        positions, strands, y, replicated = training_samples(
+            participants, chrom, len(sequences[chrom]), selected, rng, 120000 if core else 60000
+        )
+        x = np.empty((len(y), 663 if core else 71), dtype=np.float32)
         for start in np.unique(positions // CHUNK * CHUNK):
             chosen = (positions >= start) & (positions < start + CHUNK)
             values = puffin_features(model, sequences[chrom], int(start),
@@ -362,19 +384,21 @@ def fit_probe(sequences, participants, model, assembly):
             x[chosen] = values[strands[chosen], positions[chosen] - start]
         all_x.append(x)
         all_y.append(y)
-    x, y = np.concatenate(all_x), np.concatenate(all_y)
+        all_replicated.append(replicated)
+    x, y, replicated = np.concatenate(all_x), np.concatenate(all_y), np.concatenate(all_replicated)
     parameters = dict(learning_rate=0.1, min_samples_leaf=100, max_bins=63, l2_regularization=10,
                       random_state=0, early_stopping=False)
-    occurrence = HistGradientBoostingClassifier(max_iter=360 if core else 120, max_leaf_nodes=31 if core else 15,
-                                               class_weight="balanced", **parameters)
-    weights = np.ones(len(y))
+    occurrence = HistGradientBoostingClassifier(max_iter=360 if core else 120, max_leaf_nodes=127 if core else 15,
+                                               class_weight=None if core else "balanced", **parameters)
+    strength = HistGradientBoostingRegressor(max_iter=120, max_leaf_nodes=15, **parameters)
+    fit_options = {}
     if core:
-        weights[y > 0] = np.log1p(y[y > 0]) / np.log1p(y[y > 0]).mean()
-    occurrence.fit(x, y > 0, sample_weight=weights if core else None)
-    strength = None
-    if not core:
-        strength = HistGradientBoostingRegressor(max_iter=120, max_leaf_nodes=15, **parameters)
-        strength.fit(x[y > 0], np.log1p(y[y > 0]))
+        occurrence = make_pipeline(ColumnTransformer([("local", "passthrough", list(range(58, x.shape[1])))]),
+                                   occurrence)
+        strength = make_pipeline(ColumnTransformer([("local", "passthrough", list(range(58, x.shape[1])))]), strength)
+        fit_options["histgradientboostingclassifier__sample_weight"] = calculate_sample_weights(y, replicated)
+    occurrence.fit(x, y > 0, **fit_options)
+    strength.fit(x[y > 0], np.log1p(y[y > 0]))
     return occurrence, strength, float(np.log1p(y.max()))
 
 def predict_chunk_scores(sequence, start, stop, model, probe, assembly, selected=None):
@@ -384,7 +408,7 @@ def predict_chunk_scores(sequence, start, stop, model, probe, assembly, selected
         return np.rint(scores * 100_000).astype(np.int32)
     occurrence, strength, upper = probe
     core = assembly == "ilPloInte3.2"
-    x = puffin_features(model, sequence, start, stop, core).reshape(-1, 123 if core else 71)
+    x = puffin_features(model, sequence, start, stop, core).reshape(-1, 663 if core else 71)
     if selected is not None:
         x = x[selected.reshape(-1)]
     scores = occurrence.predict_proba(x)[:, 1]
@@ -456,7 +480,7 @@ def build_predictions(data_root, output_dir):
     for assembly in ASSEMBLIES:
         output_path = output_dir / f"{assembly}.predictions.npy"
         line_count = run_model(get_dataset(data_root, assembly), output_path)
-        print(f"{assembly}\t{line_count}\t{output_path}")
+        print(f"{assembly}\t{line_count}\t{output_path}\n")
 
 def train_models(argv=None):
     argv = sys.argv[1:] if argv is None else argv
@@ -466,7 +490,7 @@ def train_models(argv=None):
     data_root = PROJECT_DIR / "data"
     try:
         torch.set_num_threads(4)
-        build_predictions(data_root, data_root / "predictions" / "puffin-species")
+        build_predictions(data_root, data_root / "predictions" / "puffin-v2")
     except (OSError, ValueError, requests.RequestException) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
