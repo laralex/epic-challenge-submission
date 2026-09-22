@@ -35,7 +35,7 @@ import gzip
 import hashlib
 import os
 import sys
-from pathlib import Path
+import tempfile
 
 os.environ.setdefault("OMP_NUM_THREADS", "4")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
@@ -49,9 +49,9 @@ from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostin
 from sklearn.pipeline import make_pipeline
 from tqdm import tqdm
 
+from common import MOTH_RUN_TAG, MOTH_SHA256, PROFILE_RUNS, PROJECT_DIR, RUN_TAG, SPECIES_ASSEMBLIES
 from prepare import ASSEMBLIES, check_dataset, find_replicate_paths
 
-PROJECT_DIR = Path(__file__).resolve().parent
 K = 6
 FLANK_OFFSETS = tuple(range(-20, -5))
 CHUNK = 32768
@@ -66,7 +66,7 @@ PROBE_CONTIGS = {
     ),
     "ASM119413v2": ("NC_069004.1", "NC_068992.1", "NC_068987.1"),
 }
-
+MOTH_TRAIN_CONTIGS = PROBE_CONTIGS["ilPloInte3.2"]
 def encode_sequence(sequence):
     lookup = np.full(256, 255, dtype=np.uint8)
     for code, bases in enumerate((b"Aa", b"Cc", b"Gg", b"Tt")):
@@ -377,7 +377,8 @@ def fit_probe(sequences, participants, model, assembly):
             participants, chrom, len(sequences[chrom]), selected, rng, 120000 if core else 60000
         )
         x = np.empty((len(y), 663 if core else 71), dtype=np.float32)
-        for start in np.unique(positions // CHUNK * CHUNK):
+        starts = np.unique(positions // CHUNK * CHUNK)
+        for start in tqdm(starts, desc=f"{assembly}: {chrom} features", ascii=True, leave=False):
             chosen = (positions >= start) & (positions < start + CHUNK)
             values = puffin_features(model, sequences[chrom], int(start),
                                      min(int(start) + CHUNK, len(sequences[chrom])), core)
@@ -385,9 +386,12 @@ def fit_probe(sequences, participants, model, assembly):
         all_x.append(x)
         all_y.append(y)
         all_replicated.append(replicated)
+    print(f"{assembly}: Combining probe features...", flush=True)
     x, y, replicated = np.concatenate(all_x), np.concatenate(all_y), np.concatenate(all_replicated)
+    print(f"{assembly}: Probe matrix ready: {len(y):,} samples, {x.shape[1]} features, {x.nbytes / 2**30:.2f} GB.",
+          flush=True)
     parameters = dict(learning_rate=0.1, min_samples_leaf=100, max_bins=63, l2_regularization=10,
-                      random_state=0, early_stopping=False)
+                      random_state=0, early_stopping=False, verbose=1)
     occurrence = HistGradientBoostingClassifier(max_iter=360 if core else 120, max_leaf_nodes=127 if core else 15,
                                                class_weight=None if core else "balanced", **parameters)
     strength = HistGradientBoostingRegressor(max_iter=120, max_leaf_nodes=15, **parameters)
@@ -397,11 +401,143 @@ def fit_probe(sequences, participants, model, assembly):
                                    occurrence)
         strength = make_pipeline(ColumnTransformer([("local", "passthrough", list(range(58, x.shape[1])))]), strength)
         fit_options["histgradientboostingclassifier__sample_weight"] = calculate_sample_weights(y, replicated)
+    print(f"{assembly}: Fitting occurrence model...", flush=True)
     occurrence.fit(x, y > 0, **fit_options)
+    print(f"{assembly}: Fitting strength model on {(y > 0).sum():,} positive samples...", flush=True)
     strength.fit(x[y > 0], np.log1p(y[y > 0]))
+    print(f"{assembly}: Probe training complete.", flush=True)
     return occurrence, strength, float(np.log1p(y.max()))
 
+class ResidualDilatedBlock(nn.Module):
+    def __init__(self, channels, dilation):
+        super().__init__()
+        self.conv = nn.Conv1d(channels, channels, 3, padding=dilation, dilation=dilation)
+        self.projection = nn.Conv1d(channels, channels, 1)
+    def forward(self, x):
+        return x + self.projection(F.gelu(self.conv(F.gelu(x))))
+
+class DilatedProfileCNN(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.radius = 1033
+        self.stem = nn.Conv1d(4, 48, 21, padding=10)
+        self.blocks = nn.ModuleList(ResidualDilatedBlock(48, 2**power) for power in range(10))
+        self.output = nn.Conv1d(48, 2, 1)
+    def forward(self, x):
+        x = self.stem(x)
+        for block in self.blocks:
+            x = block(x)
+        return self.output(F.gelu(x))
+
+def load_checkpoint(path, checksum, device):
+    if not path.is_file():
+        return None
+    if hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
+        raise ValueError(f"checkpoint checksum mismatch: {path}")
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    model = DilatedProfileCNN()
+    model.load_state_dict(checkpoint["state_dict"], strict=True)
+    return model.to(device).eval()
+
+def load_moth(path, device, checksum=MOTH_SHA256):
+    return load_checkpoint(path, checksum, device)
+
+def encode_profile_examples(sequences, chroms, positions, strands, radius):
+    width = radius * 2 + 1
+    encoded = np.zeros((len(positions), 4, width), dtype=np.float32)
+    for index, (chrom, position, reverse) in enumerate(zip(chroms, positions, strands)):
+        sequence = sequences[str(chrom)]
+        start, stop = int(position) - radius, int(position) + radius + 1
+        left, right = max(0, start), min(len(sequence), stop)
+        bases = sequence[left:right]
+        valid = bases < 4
+        encoded[index, bases[valid], np.flatnonzero(valid) + left - start] = 1
+        if reverse:
+            encoded[index] = encoded[index, ::-1, ::-1]
+    return encoded
+
+def calculate_profile_loss(outputs, counts, replicated, max_log):
+    center = outputs.shape[-1] // 2
+    logits, strength = outputs[:, 0, center], outputs[:, 1, center]
+    positive = counts > 0
+    weights = torch.ones_like(counts)
+    weights[positive] = 1 + 2 * replicated[positive].float()
+    occurrence = (F.binary_cross_entropy_with_logits(logits, positive.float(), reduction="none") * weights).mean()
+    if not positive.any():
+        return occurrence
+    target = torch.log1p(counts[positive]) / max_log
+    return occurrence + 0.5 * F.smooth_l1_loss(torch.sigmoid(strength[positive]), target)
+
+def train_checkpoint(path, sequences, participants, device):
+    rows = list(read_bed_rows(participants / "template.train.bed.gz"))
+    if not set(MOTH_TRAIN_CONTIGS) <= {chrom for chrom, start, stop, strand in rows}:
+        raise ValueError("missing Moth training contigs")
+    rng = np.random.default_rng(0)
+    chroms, positions, strands, counts, replicated = [], [], [], [], []
+    for chrom in tqdm(MOTH_TRAIN_CONTIGS, desc="Moth: Collecting training examples", ascii=True):
+        selected = [row for row in rows if row[0] == chrom]
+        position, strand, count, shared = training_samples(
+            participants, chrom, len(sequences[chrom]), selected, rng, 120000
+        )
+        chroms.append(np.repeat(chrom, len(count)))
+        positions.append(position)
+        strands.append(strand)
+        counts.append(count.astype(np.float32))
+        replicated.append(shared)
+    chroms, positions, strands, counts, replicated = map(
+        np.concatenate, (chroms, positions, strands, counts, replicated)
+    )
+    max_log = float(np.log1p(counts.max()))
+    torch.manual_seed(0)
+    model = DilatedProfileCNN().to(device).train()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.0003, weight_decay=0.0001)
+    permutation = np.random.default_rng(0).permutation(len(counts))
+    batch_size = 128
+    for step, start in enumerate(tqdm(range(0, len(counts), batch_size), desc="Moth: Training", ascii=True)):
+        indices = permutation[start:start + batch_size]
+        x = torch.from_numpy(encode_profile_examples(
+            sequences, chroms[indices], positions[indices], strands[indices], model.radius
+        )).to(device)
+        y = torch.from_numpy(counts[indices]).to(device)
+        shared = torch.from_numpy(replicated[indices]).to(device)
+        loss = calculate_profile_loss(model(x), y, shared, max_log)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        if step % 250 == 0:
+            tqdm.write(f"Moth: step {step}, loss {float(loss.detach().cpu()):.6f}")
+    identity = {
+        "code_sha256": "43add830c2b50aab65ad10ed174232630b0f3c3b0073b5962c21c37fc0e599e8",
+        "train": list(MOTH_TRAIN_CONTIGS), "validation": "NC_071322.1", "audit": "NC_071313.1",
+        "seed": 0, "epochs": 1, "batch_size": batch_size, "channels": 48,
+        "dilations": [2**power for power in range(10)], "receptive_field": 2067,
+        "architecture": "residual-dilated-profile", "torch": str(torch.__version__),
+        "manifest": "dac63ee887b0e8e6f6e92f1609cdb6c7b97acb2b5db49eea09cd760ff5e8cbef",
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".checkpoint-", dir=path.parent) as temporary:
+        temporary_path = os.path.join(temporary, "model.pt")
+        torch.save({"state_dict": {name: value.detach().cpu() for name, value in model.state_dict().items()},
+                    "identity": identity}, temporary_path)
+        os.replace(temporary_path, path)
+
+@torch.inference_mode()
+def predict_moth(model, sequence, start, stop):
+    radius = model.radius
+    encoded = np.zeros((1, 4, stop - start + 2 * radius), dtype=np.float32)
+    left, right = max(0, start - radius), min(len(sequence), stop + radius)
+    bases = sequence[left:right]
+    valid = bases < 4
+    encoded[0, bases[valid], np.flatnonzero(valid) + left - (start - radius)] = 1
+    x = torch.from_numpy(encoded).to(next(model.parameters()).device)
+    raw = model(torch.cat((x, x.flip([1, 2])), 0))[:, 0, radius:radius + stop - start]
+    scores = torch.sigmoid(raw).cpu().numpy()
+    return np.rint(np.stack((scores[0], scores[1, ::-1])) * 100000).astype(np.int32)
+
 def predict_chunk_scores(sequence, start, stop, model, probe, assembly, selected=None):
+    if isinstance(model, DilatedProfileCNN):
+        return predict_moth(model, sequence, start, stop)
     if probe is None:
         scores = predict_chunk(model, sequence, start, stop).astype(np.float64)
         scores /= 1 + scores
@@ -426,10 +562,12 @@ def write_puffin(sequences, rows, model, probe, assembly, output_path):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     expected_count = sum(b - a for c, a, b, s in rows)
     output = np.lib.format.open_memmap(output_path, mode="w+", dtype=np.int32, shape=(expected_count,))
-    chunk = 15000 if probe is not None else CHUNK
+    chunk = 15000 if probe is not None or isinstance(model, DilatedProfileCNN) else CHUNK
     blocks = {}
     count = 0
     for chrom, start, stop, strand in rows:
+        if strand not in ("+", "-") or not 0 <= start < stop <= len(sequences[chrom]):
+            raise ValueError(f"invalid template interval: {chrom}:{start}-{stop}:{strand}")
         for a in range(start // chunk * chunk, stop, chunk):
             b = min(a + chunk, len(sequences[chrom]))
             lo, hi = max(start, a), min(stop, b)
@@ -453,12 +591,28 @@ def run_model(dataset, output_path):
     participants = dataset / "for_participants"
     print(f"Loading {dataset_name} genome...", flush=True)
     sequences = load_fasta(dataset / "genome" / "genome.fa.gz")
-    if dataset_name in PROBE_CONTIGS or dataset_name in ("cgigas_uk_roslin_v1", "sSquSuc5.hap2"):
+    print(f"Loaded {dataset_name} genome: {len(sequences):,} sequences.", flush=True)
+    if dataset_name in PROFILE_RUNS or dataset_name in PROBE_CONTIGS or dataset_name in (
+            "cgigas_uk_roslin_v1", "sSquSuc5.hap2"):
         rows = list(read_bed_rows(participants / "template.test.bed.gz"))
         train = {c for c, a, b, s in read_bed_rows(participants / "template.train.bed.gz")}
         if train & {c for c, a, b, s in rows}:
             raise ValueError("training and test contigs overlap")
+        if dataset_name in PROFILE_RUNS:
+            run_tag, checksum = PROFILE_RUNS[dataset_name]
+            device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
+            checkpoint = PROJECT_DIR / "data" / "checkpoints" / f"{run_tag}.pt"
+            model = load_moth(checkpoint, device, checksum)
+            if model is None:
+                print(f"Training pinned {run_tag} on {device}...", flush=True)
+                train_checkpoint(checkpoint, sequences, participants, device)
+                model = load_moth(checkpoint, device, checksum)
+            else:
+                print(f"Loaded pinned {run_tag} on {device} without retraining.", flush=True)
+            return write_puffin(sequences, rows, model, None, dataset_name, output_path)
+        print(f"Loading Puffin checkpoint for {dataset_name}...", flush=True)
         model = load_puffin(PROJECT_DIR / "data" / "pretrained")
+        print(f"Loaded Puffin checkpoint for {dataset_name}.", flush=True)
         probe = fit_probe(sequences, participants, model, dataset_name) if dataset_name in PROBE_CONTIGS else None
         print(f"Writing {dataset_name} predictions...", flush=True)
         return write_puffin(sequences, rows, model, probe, dataset_name, output_path)
@@ -476,21 +630,23 @@ def get_dataset(data_root, assembly):
         raise ValueError(f"missing or incomplete prepared dataset: {dataset}; run prepare.py")
     return dataset
 
-def build_predictions(data_root, output_dir):
-    for assembly in ASSEMBLIES:
-        output_path = output_dir / f"{assembly}.predictions.npy"
+def build_predictions(data_root, output_dir, assemblies=ASSEMBLIES):
+    for assembly in assemblies:
+        destination = data_root / "predictions" / PROFILE_RUNS[assembly][0] if assembly in PROFILE_RUNS else output_dir
+        output_path = destination / f"{assembly}.predictions.npy"
         line_count = run_model(get_dataset(data_root, assembly), output_path)
         print(f"{assembly}\t{line_count}\t{output_path}\n")
 
 def train_models(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if argv:
-        print("usage: train.py", file=sys.stderr)
+    if len(argv) > 1 or argv and argv[0] not in SPECIES_ASSEMBLIES:
+        print(f"usage: train.py [{'|'.join(SPECIES_ASSEMBLIES)}]", file=sys.stderr)
         return 2
+    assemblies = ASSEMBLIES if not argv else (SPECIES_ASSEMBLIES[argv[0]],)
     data_root = PROJECT_DIR / "data"
     try:
         torch.set_num_threads(4)
-        build_predictions(data_root, data_root / "predictions" / "puffin-v2")
+        build_predictions(data_root, data_root / "predictions" / RUN_TAG, assemblies)
     except (OSError, ValueError, requests.RequestException) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

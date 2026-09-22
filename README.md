@@ -2,17 +2,15 @@
 
 Submission for the [EPIC challenge](https://epic.autosome.org).
 
-> EPIC (Eukaryotic Promoter and transcription Initiation prediction Challenge) is a community benchmark that asks teams to predict genome-wide Pol II transcription initiation from DNA sequence alone. EPIC aims to establish a rigorous benchmark for promoter and transcription initiation prediction in understudied species, advance sequence-based genomic modelling, and improve our understanding of how regulatory information is encoded in eukaryotic genomes. Participants will train models on experimental transcription initiation data from five non-model animal species and predict initiation signals on held-out genomic regions.
-
-
-
-Only academic research is permitted based on the contents of this repository. Our solution is based on [Puffin](https://github.com/jzhoulab/puffin) model.
+Academic use only. The solution combines [Puffin](https://github.com/jzhoulab/puffin) features and sequence models.
+Place the Moth checkpoint at `data/checkpoints/moth-occurrence-v1.pt` (SHA256
+`978389a3c392b4aaa764d71405fc4eb5fbe61a7639c42ba264f377a4b8227ba5`); it is not downloaded.
 
 ## Usage
-Need Python 3.12 and [uv](https://docs.astral.sh/uv/) package manager
+Requires Python 3.12 and [uv](https://docs.astral.sh/uv/). Pass a species name to the last two commands for one species.
 ```bash
 uv sync
-uv run prepare.py    # downloads and unpacks the datasets
-uv run train.py      # trains the models, and predicts
-uv run submission.py # generates the EPIC submission archives
+uv run prepare.py
+uv run train.py
+uv run submission.py
 ```

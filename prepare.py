@@ -7,8 +7,8 @@ import tempfile
 from pathlib import Path
 
 import requests
+from common import PROJECT_DIR
 
-PROJECT_DIR = Path(__file__).resolve().parent
 BASE_URL = "https://zenodo.org/api/records/22285754/files"
 SOURCES = (
     ("ASM119413v2.tgz", 2_038_452_266, "108050274a2370f095ad508d62f5cde4"),
