@@ -44,12 +44,10 @@ import requests
 import torch
 from torch import nn
 import torch.nn.functional as F
-from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
-from sklearn.pipeline import make_pipeline
 from tqdm import tqdm
 
-from common import MOTH_RUN_TAG, MOTH_SHA256, PROFILE_RUNS, PROJECT_DIR, RUN_TAG, SPECIES_ASSEMBLIES
+from common import PROFILE_RUNS, PROJECT_DIR, SPECIES_ASSEMBLIES, calculate_run_tag, print_error
 from prepare import ASSEMBLIES, check_dataset, find_replicate_paths
 
 K = 6
@@ -57,16 +55,6 @@ FLANK_OFFSETS = tuple(range(-20, -5))
 CHUNK = 32768
 PUFFIN_REVISION = "9bc81eb922f44556879d1d2afd4c757a1d6c291e"
 PUFFIN_SHA256 = "d8a3c4a3a67d99d43606544128498c03688cac17c3f4098987f3955e26627559"
-PROBE_CONTIGS = {
-    "ilPloInte3.2": (
-        "NC_071315.1", "NC_071308.1", "NC_071298.1", "NC_071306.1", "NC_071314.1", "NC_071317.1",
-        "NC_071324.2", "NC_071301.1", "NC_071318.1", "NC_071304.1", "NC_071321.1", "NC_071295.1",
-        "NC_071307.1", "NC_071320.1", "NC_071311.1", "NC_071296.1", "NC_071316.1", "NC_071297.1",
-        "NC_071294.1", "NC_071299.1", "NC_071305.1",
-    ),
-    "ASM119413v2": ("NC_069004.1", "NC_068992.1", "NC_068987.1"),
-}
-MOTH_TRAIN_CONTIGS = PROBE_CONTIGS["ilPloInte3.2"]
 def encode_sequence(sequence):
     lookup = np.full(256, 255, dtype=np.uint8)
     for code, bases in enumerate((b"Aa", b"Cc", b"Gg", b"Tt")):
@@ -334,20 +322,26 @@ def load_puffin(directory):
     model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True), strict=True)
     return model
 
-def training_samples(participants, chrom, length, rows, rng, negative_samples=60000):
+def training_samples(participants, chrom, length, rows, rng, negative_samples=60000, positive_samples=30000,
+                     replicate_rows=None):
     signals = []
-    for path in find_replicate_paths(participants):
+    for index, path in enumerate(find_replicate_paths(participants)):
         signal = np.zeros((2, length), dtype=np.float64)
-        with open_text(path) as stream:
-            for line in stream:
-                c, a, b, _, count, strand = line.split()[:6]
-                if c == chrom:
-                    signal[int(strand == "-"), int(a):int(b)] += float(count)
+        if replicate_rows is None:
+            with open_text(path) as stream:
+                for line in stream:
+                    c, a, b, _, count, strand = line.split()[:6]
+                    if c == chrom:
+                        signal[int(strand == "-"), int(a):int(b)] += float(count)
+        else:
+            for a, b, count, strand in replicate_rows[index].get(chrom, ()):
+                signal[int(strand == "-"), a:b] += count
         signals.append(signal)
     replicate_values = [np.concatenate([signal[int(s == "-"), a:b] for c, a, b, s in rows]) for signal in signals]
     truth = replicate_values[0] + replicate_values[1]
     indices = np.sort(np.concatenate([rng.choice(v, min(limit, len(v)), replace=False)
-        for v, limit in ((np.flatnonzero(truth > 0), 30000), (np.flatnonzero(truth == 0), negative_samples))]))
+        for v, limit in ((np.flatnonzero(truth > 0), len(truth) if positive_samples is None else positive_samples),
+                         (np.flatnonzero(truth == 0), negative_samples))]))
     lengths = np.array([b - a for c, a, b, s in rows])
     boundaries = np.concatenate(([0], np.cumsum(lengths)))
     intervals = np.searchsorted(boundaries[1:], indices, side="right")
@@ -356,53 +350,34 @@ def training_samples(participants, chrom, length, rows, rng, negative_samples=60
     replicated = (replicate_values[0][indices] > 0) & (replicate_values[1][indices] > 0)
     return positions, strands, truth[indices], replicated
 
-def calculate_sample_weights(counts, replicated):
-    weights = np.ones(len(counts))
-    positive = counts > 0
-    weights[positive] = np.log1p(counts[positive])
-    weights[positive] /= weights[positive].mean()
-    weights[positive] *= 1 + 2 * replicated[positive]
-    weights[positive] /= weights[positive].mean()
-    return weights
-
 def fit_probe(sequences, participants, model, assembly):
     rows = list(read_bed_rows(participants / "template.train.bed.gz"))
-    core = assembly == "ilPloInte3.2"
-    if not set(PROBE_CONTIGS[assembly]) <= {c for c, a, b, s in rows}:
+    contigs = PROFILE_RUNS[assembly]["probe_contigs"]
+    if not set(contigs) <= {c for c, a, b, s in rows}:
         raise ValueError("missing probe training contigs")
-    rng, all_x, all_y, all_replicated = np.random.default_rng(0), [], [], []
-    for chrom in tqdm(PROBE_CONTIGS[assembly], desc=f"{assembly}: Training probe", ascii=True):
+    rng, all_x, all_y = np.random.default_rng(0), [], []
+    for chrom in tqdm(contigs, desc=f"{assembly}: Training probe", ascii=True):
         selected = [r for r in rows if r[0] == chrom]
-        positions, strands, y, replicated = training_samples(
-            participants, chrom, len(sequences[chrom]), selected, rng, 120000 if core else 60000
-        )
-        x = np.empty((len(y), 663 if core else 71), dtype=np.float32)
+        positions, strands, y, _ = training_samples(participants, chrom, len(sequences[chrom]), selected, rng)
+        x = np.empty((len(y), 71), dtype=np.float32)
         starts = np.unique(positions // CHUNK * CHUNK)
         for start in tqdm(starts, desc=f"{assembly}: {chrom} features", ascii=True, leave=False):
             chosen = (positions >= start) & (positions < start + CHUNK)
             values = puffin_features(model, sequences[chrom], int(start),
-                                     min(int(start) + CHUNK, len(sequences[chrom])), core)
+                                     min(int(start) + CHUNK, len(sequences[chrom])))
             x[chosen] = values[strands[chosen], positions[chosen] - start]
         all_x.append(x)
         all_y.append(y)
-        all_replicated.append(replicated)
     print(f"{assembly}: Combining probe features...", flush=True)
-    x, y, replicated = np.concatenate(all_x), np.concatenate(all_y), np.concatenate(all_replicated)
+    x, y = np.concatenate(all_x), np.concatenate(all_y)
     print(f"{assembly}: Probe matrix ready: {len(y):,} samples, {x.shape[1]} features, {x.nbytes / 2**30:.2f} GB.",
           flush=True)
     parameters = dict(learning_rate=0.1, min_samples_leaf=100, max_bins=63, l2_regularization=10,
                       random_state=0, early_stopping=False, verbose=1)
-    occurrence = HistGradientBoostingClassifier(max_iter=360 if core else 120, max_leaf_nodes=127 if core else 15,
-                                               class_weight=None if core else "balanced", **parameters)
+    occurrence = HistGradientBoostingClassifier(max_iter=120, max_leaf_nodes=15, class_weight="balanced", **parameters)
     strength = HistGradientBoostingRegressor(max_iter=120, max_leaf_nodes=15, **parameters)
-    fit_options = {}
-    if core:
-        occurrence = make_pipeline(ColumnTransformer([("local", "passthrough", list(range(58, x.shape[1])))]),
-                                   occurrence)
-        strength = make_pipeline(ColumnTransformer([("local", "passthrough", list(range(58, x.shape[1])))]), strength)
-        fit_options["histgradientboostingclassifier__sample_weight"] = calculate_sample_weights(y, replicated)
     print(f"{assembly}: Fitting occurrence model...", flush=True)
-    occurrence.fit(x, y > 0, **fit_options)
+    occurrence.fit(x, y > 0)
     print(f"{assembly}: Fitting strength model on {(y > 0).sum():,} positive samples...", flush=True)
     strength.fit(x[y > 0], np.log1p(y[y > 0]))
     print(f"{assembly}: Probe training complete.", flush=True)
@@ -432,15 +407,12 @@ class DilatedProfileCNN(nn.Module):
 def load_checkpoint(path, checksum, device):
     if not path.is_file():
         return None
-    if hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
+    if checksum is not None and hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
         raise ValueError(f"checkpoint checksum mismatch: {path}")
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     model = DilatedProfileCNN()
     model.load_state_dict(checkpoint["state_dict"], strict=True)
     return model.to(device).eval()
-
-def load_moth(path, device, checksum=MOTH_SHA256):
-    return load_checkpoint(path, checksum, device)
 
 def encode_profile_examples(sequences, chroms, positions, strands, radius):
     width = radius * 2 + 1
@@ -468,16 +440,29 @@ def calculate_profile_loss(outputs, counts, replicated, max_log):
     target = torch.log1p(counts[positive]) / max_log
     return occurrence + 0.5 * F.smooth_l1_loss(torch.sigmoid(strength[positive]), target)
 
-def train_checkpoint(path, sequences, participants, device):
-    rows = list(read_bed_rows(participants / "template.train.bed.gz"))
-    if not set(MOTH_TRAIN_CONTIGS) <= {chrom for chrom, start, stop, strand in rows}:
-        raise ValueError("missing Moth training contigs")
+def train_checkpoint(path, sequences, participants, device, species="Moth"):
+    rows_by_chrom = {}
+    for row in read_bed_rows(participants / "template.train.bed.gz"):
+        rows_by_chrom.setdefault(row[0], []).append(row)
+    contigs = tuple(rows_by_chrom)
+    if not contigs:
+        raise ValueError(f"missing {species} training contigs")
+    negative_samples = max(1, 720000 // len(contigs))
+    replicate_rows = []
+    for replicate in find_replicate_paths(participants):
+        by_chrom = {}
+        with open_text(replicate) as stream:
+            for line in stream:
+                chrom, a, b, _, count, strand = line.split()[:6]
+                if chrom in rows_by_chrom:
+                    by_chrom.setdefault(chrom, []).append((int(a), int(b), float(count), strand))
+        replicate_rows.append(by_chrom)
     rng = np.random.default_rng(0)
     chroms, positions, strands, counts, replicated = [], [], [], [], []
-    for chrom in tqdm(MOTH_TRAIN_CONTIGS, desc="Moth: Collecting training examples", ascii=True):
-        selected = [row for row in rows if row[0] == chrom]
+    for chrom in tqdm(contigs, desc=f"{species}: Collecting training examples", ascii=True):
         position, strand, count, shared = training_samples(
-            participants, chrom, len(sequences[chrom]), selected, rng, 120000
+            participants, chrom, len(sequences[chrom]), rows_by_chrom[chrom], rng, negative_samples,
+            positive_samples=None, replicate_rows=replicate_rows
         )
         chroms.append(np.repeat(chrom, len(count)))
         positions.append(position)
@@ -493,7 +478,7 @@ def train_checkpoint(path, sequences, participants, device):
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.0003, weight_decay=0.0001)
     permutation = np.random.default_rng(0).permutation(len(counts))
     batch_size = 128
-    for step, start in enumerate(tqdm(range(0, len(counts), batch_size), desc="Moth: Training", ascii=True)):
+    for step, start in enumerate(tqdm(range(0, len(counts), batch_size), desc=f"{species}: Training", ascii=True)):
         indices = permutation[start:start + batch_size]
         x = torch.from_numpy(encode_profile_examples(
             sequences, chroms[indices], positions[indices], strands[indices], model.radius
@@ -506,14 +491,12 @@ def train_checkpoint(path, sequences, participants, device):
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         if step % 250 == 0:
-            tqdm.write(f"Moth: step {step}, loss {float(loss.detach().cpu()):.6f}")
+            tqdm.write(f"{species}: step {step}, loss {float(loss.detach().cpu()):.6f}")
     identity = {
-        "code_sha256": "43add830c2b50aab65ad10ed174232630b0f3c3b0073b5962c21c37fc0e599e8",
-        "train": list(MOTH_TRAIN_CONTIGS), "validation": "NC_071322.1", "audit": "NC_071313.1",
+        "train": list(contigs),
         "seed": 0, "epochs": 1, "batch_size": batch_size, "channels": 48,
         "dilations": [2**power for power in range(10)], "receptive_field": 2067,
         "architecture": "residual-dilated-profile", "torch": str(torch.__version__),
-        "manifest": "dac63ee887b0e8e6f6e92f1609cdb6c7b97acb2b5db49eea09cd760ff5e8cbef",
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".checkpoint-", dir=path.parent) as temporary:
@@ -543,14 +526,12 @@ def predict_chunk_scores(sequence, start, stop, model, probe, assembly, selected
         scores /= 1 + scores
         return np.rint(scores * 100_000).astype(np.int32)
     occurrence, strength, upper = probe
-    core = assembly == "ilPloInte3.2"
-    x = puffin_features(model, sequence, start, stop, core).reshape(-1, 663 if core else 71)
+    x = puffin_features(model, sequence, start, stop).reshape(-1, 71)
     if selected is not None:
         x = x[selected.reshape(-1)]
     scores = occurrence.predict_proba(x)[:, 1]
-    if not core:
-        scores *= np.expm1(np.clip(strength.predict(x), 0, upper))
-        scores /= 1 + scores
+    scores *= np.expm1(np.clip(strength.predict(x), 0, upper))
+    scores /= 1 + scores
     scores = np.rint(scores * 100_000).astype(np.int32)
     if selected is None:
         return scores.reshape(2, stop - start)
@@ -588,32 +569,38 @@ def write_puffin(sequences, rows, model, probe, assembly, output_path):
 
 def run_model(dataset, output_path):
     dataset_name = dataset.name
+    run = PROFILE_RUNS.get(dataset_name)
     participants = dataset / "for_participants"
     print(f"Loading {dataset_name} genome...", flush=True)
     sequences = load_fasta(dataset / "genome" / "genome.fa.gz")
     print(f"Loaded {dataset_name} genome: {len(sequences):,} sequences.", flush=True)
-    if dataset_name in PROFILE_RUNS or dataset_name in PROBE_CONTIGS or dataset_name in (
-            "cgigas_uk_roslin_v1", "sSquSuc5.hap2"):
+    if run and run["algorithm"] == "context":
+        train = {c for c, a, b, s in read_bed_rows(participants / "template.train.bed.gz")}
+        test = {c for c, a, b, s in read_bed_rows(participants / "template.test.bed.gz")}
+        if train & test:
+            raise ValueError("training and test contigs overlap")
+    if run and run["algorithm"] != "context":
         rows = list(read_bed_rows(participants / "template.test.bed.gz"))
         train = {c for c, a, b, s in read_bed_rows(participants / "template.train.bed.gz")}
         if train & {c for c, a, b, s in rows}:
             raise ValueError("training and test contigs overlap")
-        if dataset_name in PROFILE_RUNS:
-            run_tag, checksum = PROFILE_RUNS[dataset_name]
+        if run["algorithm"] == "occurrence":
+            run_tag = calculate_run_tag(PROJECT_DIR / "data", run)
+            checksum = run["checkpoint_hash"] if run_tag.endswith(f'-v{run["version"]}') else None
             device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
             checkpoint = PROJECT_DIR / "data" / "checkpoints" / f"{run_tag}.pt"
-            model = load_moth(checkpoint, device, checksum)
+            model = load_checkpoint(checkpoint, checksum, device)
             if model is None:
-                print(f"Training pinned {run_tag} on {device}...", flush=True)
-                train_checkpoint(checkpoint, sequences, participants, device)
-                model = load_moth(checkpoint, device, checksum)
+                print(f"Training local {run_tag} on {device}...", flush=True)
+                train_checkpoint(checkpoint, sequences, participants, device, species=run["species"].title())
+                model = load_checkpoint(checkpoint, checksum, device)
             else:
-                print(f"Loaded pinned {run_tag} on {device} without retraining.", flush=True)
+                print(f"Loaded {run_tag} on {device} without retraining.", flush=True)
             return write_puffin(sequences, rows, model, None, dataset_name, output_path)
         print(f"Loading Puffin checkpoint for {dataset_name}...", flush=True)
         model = load_puffin(PROJECT_DIR / "data" / "pretrained")
         print(f"Loaded Puffin checkpoint for {dataset_name}.", flush=True)
-        probe = fit_probe(sequences, participants, model, dataset_name) if dataset_name in PROBE_CONTIGS else None
+        probe = fit_probe(sequences, participants, model, dataset_name) if run["algorithm"] == "probe" else None
         print(f"Writing {dataset_name} predictions...", flush=True)
         return write_puffin(sequences, rows, model, probe, dataset_name, output_path)
     core_scores, flank_scores = fit_model(
@@ -630,25 +617,25 @@ def get_dataset(data_root, assembly):
         raise ValueError(f"missing or incomplete prepared dataset: {dataset}; run prepare.py")
     return dataset
 
-def build_predictions(data_root, output_dir, assemblies=ASSEMBLIES):
+def build_predictions(data_root, assemblies=ASSEMBLIES):
     for assembly in assemblies:
-        destination = data_root / "predictions" / PROFILE_RUNS[assembly][0] if assembly in PROFILE_RUNS else output_dir
-        output_path = destination / f"{assembly}.predictions.npy"
+        run_tag = calculate_run_tag(data_root, PROFILE_RUNS[assembly]) if assembly in PROFILE_RUNS else "context-v1"
+        output_path = data_root / "predictions" / f"{run_tag}.{assembly}.predictions.npy"
         line_count = run_model(get_dataset(data_root, assembly), output_path)
         print(f"{assembly}\t{line_count}\t{output_path}\n")
 
 def train_models(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) > 1 or argv and argv[0] not in SPECIES_ASSEMBLIES:
-        print(f"usage: train.py [{'|'.join(SPECIES_ASSEMBLIES)}]", file=sys.stderr)
+        print_error(f"usage: train.py [{'|'.join(SPECIES_ASSEMBLIES)}]")
         return 2
     assemblies = ASSEMBLIES if not argv else (SPECIES_ASSEMBLIES[argv[0]],)
     data_root = PROJECT_DIR / "data"
     try:
         torch.set_num_threads(4)
-        build_predictions(data_root, data_root / "predictions" / RUN_TAG, assemblies)
+        build_predictions(data_root, assemblies)
     except (OSError, ValueError, requests.RequestException) as error:
-        print(f"error: {error}", file=sys.stderr)
+        print_error(error)
         return 1
     return 0
 

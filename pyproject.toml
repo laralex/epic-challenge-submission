@@ -14,3 +14,6 @@ dependencies = [
 cache-dir = "data/uv-cache"
 python-downloads = "never"
 python-preference = "system"
+
+[tool.pytest.ini_options]
+addopts = "--basetemp=.pytest-tmp"

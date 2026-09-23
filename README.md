@@ -3,8 +3,8 @@
 Submission for the [EPIC challenge](https://epic.autosome.org).
 
 Academic use only. The solution combines [Puffin](https://github.com/jzhoulab/puffin) features and sequence models.
-Place the Moth checkpoint at `data/checkpoints/moth-occurrence-v1.pt` (SHA256
-`978389a3c392b4aaa764d71405fc4eb5fbe61a7639c42ba264f377a4b8227ba5`); it is not downloaded.
+Models in `common.py`: Moth occurrence, Octopus probe, Bug context, Oyster and Dogfish Puffin.
+Moth uses pinned weights or trains the next version locally.
 
 ## Usage
 Requires Python 3.12 and [uv](https://docs.astral.sh/uv/). Pass a species name to the last two commands for one species.

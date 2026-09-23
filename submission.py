@@ -5,7 +5,7 @@ import sys
 import numpy as np
 from tqdm import tqdm
 
-from common import PROFILE_RUNS, PROJECT_DIR, RUN_TAG, SPECIES_ASSEMBLIES, SPECIES_TAGS
+from common import PROFILE_RUNS, PROJECT_DIR, SPECIES_ASSEMBLIES, calculate_run_tag, print_error
 
 MAX_SUBMISSION_SIZE = 1_000_000_000
 MAX_RELATIVE_ERROR_PPM = 20
@@ -47,46 +47,50 @@ def write_submission(predictions_path, output_path, description="Compressing sub
                     progress.update(len(values))
     return len(predictions)
 
-def build_species_submission(data_root, output_dir, assembly, position=None):
-    profile = assembly in PROFILE_RUNS
-    run_tag = PROFILE_RUNS[assembly][0] if profile else RUN_TAG
-    predictions_dir = data_root / "predictions" / run_tag
-    if profile:
-        output_dir = data_root / "submissions" / run_tag
-    species = SPECIES_TAGS[assembly]
+def build_species_submission(data_root, assembly, position=None):
+    run = PROFILE_RUNS[assembly]
+    run_tag = calculate_run_tag(data_root, run)
+    species = run["species"].title()
+    predictions_path = data_root / "predictions" / f"{run_tag}.{assembly}.predictions.npy"
+    if not predictions_path.is_file():
+        print_error(f"missing prediction file: {predictions_path}; skipping {assembly}")
+        return None
     tqdm.write(f"{assembly}: Loading {species} predictions...")
-    predictions_path = predictions_dir / f"{assembly}.predictions.npy"
-    output_path = output_dir / f"{species}.{assembly}.predictions.txt.gz"
+    output_path = data_root / "submissions" / f"{run_tag}.{species}.{assembly}.predictions.txt.gz"
     tqdm.write(f"{assembly}: Writing submission archive...")
-    line_count = write_submission(predictions_path, output_path, f"{species}: Compressing", position, exact=profile)
+    line_count = write_submission(predictions_path, output_path, f"{species}: Compressing", position,
+                                  exact=run["algorithm"] in ("occurrence", "probe"))
     if output_path.stat().st_size >= MAX_SUBMISSION_SIZE:
         raise ValueError(f"submission exceeds size limit: {output_path}")
     tqdm.write(f"{assembly}: Submission archive complete.")
     return assembly, line_count, output_path
 
-def build_submission(data_root, output_dir, assemblies=tuple(SPECIES_TAGS)):
+def build_submission(data_root, assemblies=tuple(PROFILE_RUNS)):
     assemblies = tuple(assemblies)
     if len(assemblies) == 1:
-        results = [build_species_submission(data_root, output_dir, assemblies[0])]
+        results = [build_species_submission(data_root, assemblies[0])]
     else:
         with ThreadPoolExecutor(max_workers=len(assemblies)) as executor:
-            futures = [executor.submit(build_species_submission, data_root, output_dir, assembly, position)
+            futures = [executor.submit(build_species_submission, data_root, assembly, position)
                        for position, assembly in enumerate(assemblies)]
             results = [future.result() for future in futures]
-    for assembly, line_count, output_path in results:
+    for result in results:
+        if result is None:
+            continue
+        assembly, line_count, output_path = result
         print(f"{assembly}\t{line_count}\t{output_path}\n")
 
 def generate_submission(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) > 1 or argv and argv[0] not in SPECIES_ASSEMBLIES:
-        print(f"usage: submission.py [{'|'.join(SPECIES_ASSEMBLIES)}]", file=sys.stderr)
+        print_error(f"usage: submission.py [{'|'.join(SPECIES_ASSEMBLIES)}]")
         return 2
-    assemblies = tuple(SPECIES_TAGS) if not argv else (SPECIES_ASSEMBLIES[argv[0]],)
+    assemblies = tuple(PROFILE_RUNS) if not argv else (SPECIES_ASSEMBLIES[argv[0]],)
     data_root = PROJECT_DIR / "data"
     try:
-        build_submission(data_root, data_root / "submissions" / RUN_TAG, assemblies)
+        build_submission(data_root, assemblies)
     except (OSError, ValueError) as error:
-        print(f"error: {error}", file=sys.stderr)
+        print_error(error)
         return 1
     return 0
 

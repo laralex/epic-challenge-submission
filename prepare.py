@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 import requests
-from common import PROJECT_DIR
+from common import PROJECT_DIR, print_error
 
 BASE_URL = "https://zenodo.org/api/records/22285754/files"
 SOURCES = (
@@ -114,7 +114,7 @@ def get_dataset(data_root, assembly):
 def prepare_data(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv:
-        print("usage: prepare.py", file=sys.stderr)
+        print_error("usage: prepare.py")
         return 2
     data_root = PROJECT_DIR / "data"
     downloads = data_root / "downloads"
@@ -128,7 +128,7 @@ def prepare_data(argv=None):
                 print(f"verified: {destination}")
                 get_dataset(data_root, Path(name).stem)
     except (OSError, requests.RequestException, RuntimeError, tarfile.TarError, ValueError) as error:
-        print(f"error: {error}", file=sys.stderr)
+        print_error(error)
         return 1
     return 0
 
