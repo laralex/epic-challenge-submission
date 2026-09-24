@@ -7,7 +7,8 @@ import tempfile
 from pathlib import Path
 
 import requests
-from common import PROJECT_DIR, print_error
+from common import (BORZOI_HASHES, BORZOI_REVISION, DNABERT_HASHES, DNABERT_REVISION, PROJECT_DIR,
+                    PUFFIN_REVISION, PUFFIN_SHA256, print_error)
 
 BASE_URL = "https://zenodo.org/api/records/22285754/files"
 SOURCES = (
@@ -66,6 +67,39 @@ def download_file(source, destination, session):
     if not verify_file(partial, source):
         raise RuntimeError(f"downloaded {name} failed size or checksum verification")
     partial.replace(destination)
+
+def download_model(url, destination, checksum, session):
+    if destination.is_file():
+        with destination.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() == checksum:
+                return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    partial = destination.with_suffix(destination.suffix + ".partial")
+    digest = hashlib.sha256()
+    print(f"Downloading {destination.name}...", flush=True)
+    with session.get(url, stream=True, timeout=(10, 60)) as response:
+        response.raise_for_status()
+        with partial.open("wb") as stream:
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                stream.write(chunk)
+                digest.update(chunk)
+            stream.flush()
+            os.fsync(stream.fileno())
+    if digest.hexdigest() != checksum:
+        raise ValueError(f"model checksum mismatch: {destination.name}")
+    partial.replace(destination)
+    print(f"verified: {destination}")
+
+def prepare_models(data_root, session):
+    pretrained = data_root / "pretrained"
+    url = f"https://raw.githubusercontent.com/jzhoulab/puffin/{PUFFIN_REVISION}/resources/puffin.pth"
+    download_model(url, pretrained / "puffin.pth", PUFFIN_SHA256, session)
+    base = f"https://huggingface.co/zhihan1996/DNABERT-2-117M/resolve/{DNABERT_REVISION}"
+    for name, checksum in DNABERT_HASHES.items():
+        download_model(f"{base}/{name}", pretrained / "dnabert2-7bce263" / name, checksum, session)
+    base = f"https://huggingface.co/johahi/borzoi-replicate-0/resolve/{BORZOI_REVISION}"
+    for name, checksum in BORZOI_HASHES.items():
+        download_model(f"{base}/{name}", pretrained / "borzoi" / name, checksum, session)
 
 def find_replicate_paths(participants):
     pattern = re.compile(r"^csRNA(?:-.+)?-r([12])-train\.bed\.gz$")
@@ -127,6 +161,7 @@ def prepare_data(argv=None):
                 download_file(source, destination, session)
                 print(f"verified: {destination}")
                 get_dataset(data_root, Path(name).stem)
+            prepare_models(data_root, session)
     except (OSError, requests.RequestException, RuntimeError, tarfile.TarError, ValueError) as error:
         print_error(error)
         return 1

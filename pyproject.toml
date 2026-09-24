@@ -8,12 +8,20 @@ dependencies = [
     "tqdm>=4.67,<5",
     "torch==2.6.0",
     "scikit-learn==1.9.1",
+    "transformers==4.40.2",
+    "tokenizers==0.19.1",
+    "einops==0.7.0",
+    "borzoi-pytorch==0.4.0",
+    "polars==1.34.0",
+    "pyfaidx==0.9.0.3",
 ]
 
 [tool.uv]
+exclude-dependencies = ["jupyter"]
 cache-dir = "data/uv-cache"
 python-downloads = "never"
 python-preference = "system"
 
 [tool.pytest.ini_options]
+testpaths = ["tests"]
 addopts = "--basetemp=.pytest-tmp"
