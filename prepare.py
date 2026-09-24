@@ -1,4 +1,6 @@
+import csv
 import hashlib
+import importlib.metadata
 import os
 import re
 import sys
@@ -7,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 import requests
-from common import (BORZOI_HASHES, BORZOI_REVISION, DNABERT_HASHES, DNABERT_REVISION, PROJECT_DIR,
+from common import (BORZOI_HASHES, BORZOI_REVISION, BORZOI_TARGETS_SHA256, DNABERT_HASHES, DNABERT_REVISION, PROJECT_DIR,
                     PUFFIN_REVISION, PUFFIN_SHA256, print_error)
 
 BASE_URL = "https://zenodo.org/api/records/22285754/files"
@@ -90,6 +92,18 @@ def download_model(url, destination, checksum, session):
     partial.replace(destination)
     print(f"verified: {destination}")
 
+def verify_borzoi_targets():
+    path = importlib.metadata.distribution("borzoi-pytorch").locate_file("borzoi_pytorch/precomputed/targets.txt")
+    if not path.is_file():
+        raise ValueError(f"missing Borzoi targets: {path}")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != BORZOI_TARGETS_SHA256:
+            raise ValueError(f"Borzoi targets checksum mismatch: {path}")
+    with path.open() as stream:
+        tracks = [row for row in csv.DictReader(stream, delimiter="\t") if row["description"].startswith("CAGE:")]
+    if tuple(sum(row["identifier"].endswith(strand) for row in tracks) for strand in ("+", "-")) != (638, 638):
+        raise ValueError("expected 638 paired Borzoi CAGE tracks")
+
 def prepare_models(data_root, session):
     pretrained = data_root / "pretrained"
     url = f"https://raw.githubusercontent.com/jzhoulab/puffin/{PUFFIN_REVISION}/resources/puffin.pth"
@@ -100,6 +114,7 @@ def prepare_models(data_root, session):
     base = f"https://huggingface.co/johahi/borzoi-replicate-0/resolve/{BORZOI_REVISION}"
     for name, checksum in BORZOI_HASHES.items():
         download_model(f"{base}/{name}", pretrained / "borzoi" / name, checksum, session)
+    verify_borzoi_targets()
 
 def find_replicate_paths(participants):
     pattern = re.compile(r"^csRNA(?:-.+)?-r([12])-train\.bed\.gz$")

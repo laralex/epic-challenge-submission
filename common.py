@@ -85,6 +85,39 @@ def calculate_run_tag(data_root, run):
         return f'{stem}{max([run["version"] + 1, *versions])}'
     return tag
 
+# Retained folds; the first six contigs (three for oyster) define the DNABERT/small-CNN screen.
+TRAINING_CONTIGS = {
+    "ASM119413v2": (
+        "NC_069004.1", "NC_068992.1", "NC_068987.1", "NC_069009.1", "NC_069010.1",
+        "NC_068985.1", "NC_068991.1", "NC_068998.1", "NC_068997.1", "NC_069000.1",
+        "NC_069002.1", "NC_068994.1",
+    ),
+    "Ofas_2.0": (
+        "KZ806907.1", "KZ806879.1", "KZ806884.1", "KZ806896.1", "KZ807346.1",
+        "KZ806924.1", "KZ806889.1", "KZ806912.1", "KZ806910.1", "KZ806888.1",
+        "KZ806980.1", "KZ807013.1", "KZ806987.1", "KZ806880.1", "KZ806874.1",
+        "KZ806899.1", "KZ806969.1", "KZ806942.1", "KZ806941.1", "KZ806967.1",
+        "KZ806948.1", "KZ806890.1", "KZ806955.1", "KZ806906.1", "KZ815670.1",
+        "KZ806943.1", "KZ806898.1", "KZ806922.1", "KZ807023.1", "KZ806877.1",
+        "KZ807065.1", "KZ806885.1", "KZ806916.1", "KZ806962.1", "KZ806919.1",
+        "KZ806904.1",
+    ),
+    "cgigas_uk_roslin_v1": (
+        "NC_047564.1", "NC_047561.1", "NW_022994865.1",
+    ),
+    "ilPloInte3.2": (
+        "NC_071315.1", "NC_071308.1", "NC_071298.1", "NC_071306.1", "NC_071314.1",
+        "NC_071317.1", "NC_071324.2", "NC_071301.1", "NC_071318.1", "NC_071304.1",
+        "NC_071321.1", "NC_071295.1", "NC_071307.1", "NC_071320.1", "NC_071311.1",
+        "NC_071296.1", "NC_071316.1", "NC_071297.1", "NC_071294.1", "NC_071299.1",
+        "NC_071305.1",
+    ),
+    "sSquSuc5.hap2": (
+        "JBNPQJ010000080.1", "JBNPQJ010000092.1", "JBNPQJ010000112.1", "CM115720.1", "JBNPQJ010000037.1",
+        "CM115712.1",
+    ),
+}
+
 SPECIES_ASSEMBLIES = {run["species"].title(): assembly for assembly, run in PROFILE_RUNS.items()}
 
 def print_error(message):

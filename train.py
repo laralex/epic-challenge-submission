@@ -49,12 +49,124 @@ from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostin
 from tqdm import tqdm
 
 from common import (BORZOI_HASHES, BORZOI_TARGETS_SHA256, CHECKPOINT_HASHES, DNABERT_HASHES, PROFILE_RUNS,
-                    PROJECT_DIR, PUFFIN_SHA256, SPECIES_ASSEMBLIES, calculate_run_tag, print_error)
+                    PROJECT_DIR, SPECIES_ASSEMBLIES, TRAINING_CONTIGS, calculate_run_tag, print_error)
 from prepare import ASSEMBLIES, check_dataset, find_replicate_paths
 
 K = 6
 FLANK_OFFSETS = tuple(range(-20, -5))
 CHUNK = 32768
+
+#################################################################################
+##### Puffin pretrained model
+def fft_conv(x, weight, bias, cache=None):
+    length, width = x.shape[-1], weight.shape[-1]
+    size = 1 << (length + width - 2).bit_length()
+    spectrum = torch.fft.rfft(x, n=size)
+    key = (weight.data_ptr(), weight._version, size, weight.device, weight.dtype)
+    kernels = cache.get(key) if cache is not None else None
+    if kernels is None:
+        kernels = torch.fft.rfft(weight.flip(-1), n=size)
+        if cache is not None:
+            cache[key] = kernels
+    result = torch.fft.irfft(torch.einsum("bif,oif->bof", spectrum, kernels), n=size)
+    return result[..., width // 2:width // 2 + length] + bias[None, :, None]
+
+class Puffin(nn.Module):
+    # Architecture from jzhoulab/puffin at PUFFIN_REVISION.
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv1d(4, 10, 51, padding=25)
+        self.conv_inr = nn.Conv1d(4, 10, 15, padding=7)
+        self.conv_sim = nn.Conv1d(4, 32, 3, padding=1)
+        self.deconv = nn.Conv1d(20, 10, 601, padding=300)
+        self.deconv_sim = nn.Conv1d(64, 10, 601, padding=300)
+        self.deconv_inr = nn.ConvTranspose1d(20, 10, 15, padding=7)
+        self.scaler = nn.Parameter(torch.ones(1))
+        self.scaler2 = nn.Parameter(torch.ones(1))
+        self._fft_cache = {}
+
+    def forward(self, x):
+        features = [F.softplus(torch.cat([layer(x), layer(x.flip([1, 2])).flip([2])], 1))
+                    for layer in (self.conv, self.conv_sim, self.conv_inr)]
+        outputs = []
+        cache = self._fft_cache if not torch.is_grad_enabled() else None
+        for feature, layer in zip(features[:2], (self.deconv, self.deconv_sim)):
+            weight, bias = layer.weight[4:6], layer.bias[4:6]
+            outputs.append(fft_conv(feature, weight, bias, cache))
+        inr = F.conv_transpose1d(features[2], self.deconv_inr.weight[:, 4:6], self.deconv_inr.bias[4:6], padding=7)
+        return F.softplus(outputs[0] + outputs[1] + inr)
+
+def encode_window(sequence, start, stop):
+    encoded = np.zeros((1, 4, stop - start), dtype=np.float32)
+    left, right = max(0, start), min(len(sequence), stop)
+    bases = sequence[left:right]
+    valid = bases < 4
+    encoded[0, bases[valid], np.flatnonzero(valid) + left - start] = 1
+    return torch.from_numpy(encoded)
+
+@torch.inference_mode()
+def predict_chunk(model, sequence, start, stop):
+    x = encode_window(sequence, start - 325, stop + 325)
+    prediction = model(torch.cat([x, x.flip([1, 2])], 0))
+    prediction = (prediction[0] + prediction[1].flip([0, 1])) * 0.5
+    return prediction[:, 325:-325].numpy().copy()
+
+@torch.inference_mode()
+def puffin_features(model, sequence, start, stop, core=False):
+    halo, length = 335, stop - start
+    x = encode_window(sequence, start - halo, stop + halo)
+    x = torch.cat((x, x.flip([1, 2])), 0)
+    predictions = model(x)
+    predictions = (predictions + predictions.flip([0, 1, 2])) * 0.5
+    motifs = torch.cat((F.softplus(model.conv(x)), F.softplus(model.conv_inr(x))), 1)
+    missing = F.avg_pool1d((x.sum(1, keepdim=True) == 0).float(), 651, stride=1, padding=325)
+    result = []
+    for strand in range(2):
+        tracks = [torch.log1p(predictions[strand, :, halo + offset:halo + length + offset])
+                  for offset in (-10, -5, -2, -1, 0, 1, 2, 5, 10)]
+        tracks += [torch.log1p(motifs[strand, :, halo:halo + length]),
+                   torch.log1p(motifs[1 - strand].flip(-1)[:, halo:halo + length])]
+        tracks += [x[strand, :, halo + offset:halo + length + offset]
+                   for offset in (range(-100, 51) if core else (-1, 0, 1))]
+        tracks += [missing[strand, :, halo:halo + length]]
+        values = torch.cat(tracks, 0).T.numpy()
+        result.append(values if strand == 0 else values[::-1])
+    return np.stack(result)
+
+def load_puffin(directory):
+    path = directory / "puffin.pth"
+    model = Puffin().eval()
+    model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True), strict=True)
+    return model
+
+##### Borzoi pretrained model
+def load_borzoi(directory):
+    os.environ["HF_HOME"] = str(PROJECT_DIR / "data/hf-home")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    import borzoi_pytorch
+    from safetensors.torch import load_file
+    targets = Path(borzoi_pytorch.__file__).parent / "precomputed/targets.txt"
+    with targets.open() as stream:
+        tracks = [row for row in csv.DictReader(stream, delimiter="\t") if row["description"].startswith("CAGE:")]
+    indices = tuple([int(row[""]) for row in tracks if row["identifier"].endswith(strand)] for strand in ("+", "-"))
+    model = borzoi_pytorch.Borzoi.from_hparams(**json.loads((directory / "config.json").read_text()))
+    model.load_state_dict(load_file(directory / "model.safetensors"), strict=True)
+    return model.requires_grad_(False).eval(), indices
+
+##### DNABERT pretrained model
+def load_dnabert(directory):
+    os.environ["HF_HOME"] = str(PROJECT_DIR / "data/hf-home")
+    os.environ["HF_MODULES_CACHE"] = str(PROJECT_DIR / "data/hf-home/modules")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    from transformers import AutoModel, AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True, trust_remote_code=True)
+    base = AutoModel.from_pretrained(directory, local_files_only=True, trust_remote_code=True)
+    return tokenizer, base
+
+#################################################################################
+
 def encode_sequence(sequence):
     lookup = np.full(256, 255, dtype=np.uint8)
     for code, bases in enumerate((b"Aa", b"Cc", b"Gg", b"Tt")):
@@ -228,90 +340,6 @@ def write_predictions(sequences, template_path, core_scores, flank_scores, outpu
     output.flush()
     return line_count
 
-def fft_conv(x, weight, bias, cache=None):
-    length, width = x.shape[-1], weight.shape[-1]
-    size = 1 << (length + width - 2).bit_length()
-    spectrum = torch.fft.rfft(x, n=size)
-    key = (weight.data_ptr(), weight._version, size, weight.device, weight.dtype)
-    kernels = cache.get(key) if cache is not None else None
-    if kernels is None:
-        kernels = torch.fft.rfft(weight.flip(-1), n=size)
-        if cache is not None:
-            cache[key] = kernels
-    result = torch.fft.irfft(torch.einsum("bif,oif->bof", spectrum, kernels), n=size)
-    return result[..., width // 2:width // 2 + length] + bias[None, :, None]
-
-class Puffin(nn.Module):
-    # Architecture from jzhoulab/puffin at PUFFIN_REVISION.
-    def __init__(self):
-        super().__init__()
-        self.conv = nn.Conv1d(4, 10, 51, padding=25)
-        self.conv_inr = nn.Conv1d(4, 10, 15, padding=7)
-        self.conv_sim = nn.Conv1d(4, 32, 3, padding=1)
-        self.deconv = nn.Conv1d(20, 10, 601, padding=300)
-        self.deconv_sim = nn.Conv1d(64, 10, 601, padding=300)
-        self.deconv_inr = nn.ConvTranspose1d(20, 10, 15, padding=7)
-        self.scaler = nn.Parameter(torch.ones(1))
-        self.scaler2 = nn.Parameter(torch.ones(1))
-        self._fft_cache = {}
-
-    def forward(self, x):
-        features = [F.softplus(torch.cat([layer(x), layer(x.flip([1, 2])).flip([2])], 1))
-                    for layer in (self.conv, self.conv_sim, self.conv_inr)]
-        outputs = []
-        cache = self._fft_cache if not torch.is_grad_enabled() else None
-        for feature, layer in zip(features[:2], (self.deconv, self.deconv_sim)):
-            weight, bias = layer.weight[4:6], layer.bias[4:6]
-            outputs.append(fft_conv(feature, weight, bias, cache))
-        inr = F.conv_transpose1d(features[2], self.deconv_inr.weight[:, 4:6], self.deconv_inr.bias[4:6], padding=7)
-        return F.softplus(outputs[0] + outputs[1] + inr)
-
-def encode_window(sequence, start, stop):
-    encoded = np.zeros((1, 4, stop - start), dtype=np.float32)
-    left, right = max(0, start), min(len(sequence), stop)
-    bases = sequence[left:right]
-    valid = bases < 4
-    encoded[0, bases[valid], np.flatnonzero(valid) + left - start] = 1
-    return torch.from_numpy(encoded)
-
-@torch.inference_mode()
-def predict_chunk(model, sequence, start, stop):
-    x = encode_window(sequence, start - 325, stop + 325)
-    prediction = model(torch.cat([x, x.flip([1, 2])], 0))
-    prediction = (prediction[0] + prediction[1].flip([0, 1])) * 0.5
-    return prediction[:, 325:-325].numpy().copy()
-
-@torch.inference_mode()
-def puffin_features(model, sequence, start, stop, core=False):
-    halo, length = 335, stop - start
-    x = encode_window(sequence, start - halo, stop + halo)
-    x = torch.cat((x, x.flip([1, 2])), 0)
-    predictions = model(x)
-    predictions = (predictions + predictions.flip([0, 1, 2])) * 0.5
-    motifs = torch.cat((F.softplus(model.conv(x)), F.softplus(model.conv_inr(x))), 1)
-    missing = F.avg_pool1d((x.sum(1, keepdim=True) == 0).float(), 651, stride=1, padding=325)
-    result = []
-    for strand in range(2):
-        tracks = [torch.log1p(predictions[strand, :, halo + offset:halo + length + offset])
-                  for offset in (-10, -5, -2, -1, 0, 1, 2, 5, 10)]
-        tracks += [torch.log1p(motifs[strand, :, halo:halo + length]),
-                   torch.log1p(motifs[1 - strand].flip(-1)[:, halo:halo + length])]
-        tracks += [x[strand, :, halo + offset:halo + length + offset]
-                   for offset in (range(-100, 51) if core else (-1, 0, 1))]
-        tracks += [missing[strand, :, halo:halo + length]]
-        values = torch.cat(tracks, 0).T.numpy()
-        result.append(values if strand == 0 else values[::-1])
-    return np.stack(result)
-
-def load_puffin(directory):
-    path = directory / "puffin.pth"
-    if not path.is_file():
-        raise ValueError(f"missing prepared model: {path}; run prepare.py")
-    verify_file(path, PUFFIN_SHA256)
-    model = Puffin().eval()
-    model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True), strict=True)
-    return model
-
 def training_samples(participants, chrom, length, rows, rng, negative_samples=60000, positive_samples=30000,
                      replicate_rows=None):
     signals = []
@@ -373,6 +401,7 @@ def fit_probe(sequences, participants, model, assembly):
     print(f"{assembly}: Probe training complete.", flush=True)
     return occurrence, strength, float(np.log1p(y.max()))
 
+# Profile CNN: moth, bug, octopus, and dogfish
 class ResidualDilatedBlock(nn.Module):
     def __init__(self, channels, dilation):
         super().__init__()
@@ -398,8 +427,8 @@ def load_checkpoint(path, checksum, device):
     if not path.is_file():
         print(f"\033[38;5;208mCheckpoint not found: {path}\033[0m", flush=True)
         return None
-    if checksum is not None and hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
-        raise ValueError(f"checkpoint checksum mismatch: {path}")
+    if checksum is not None:
+        verify_checkpoint(path) if path.name in CHECKPOINT_HASHES else verify_file(path, checksum)
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     model = DilatedProfileCNN()
     model.load_state_dict(checkpoint["state_dict"], strict=True)
@@ -432,70 +461,167 @@ def calculate_profile_loss(outputs, counts, replicated, max_log):
     target = torch.log1p(counts[positive]) / max_log
     return occurrence + 0.5 * F.smooth_l1_loss(torch.sigmoid(strength[positive]), target)
 
-def train_checkpoint(path, sequences, participants, device, species="Moth"):
+def calculate_checkpoint_recipe(name):
+    assembly = next(a for a, run in PROFILE_RUNS.items() if name in run.values())
+    assemblies = tuple(PROFILE_RUNS) if name == "dnabert-shared-v1.pt" else (assembly,)
+    full = "masked" in name or name in ("moth-occurrence-v1.pt", "moth-strength-v1.pt")
+    recipe = {"version": 1, "checkpoint": name, "seed": 0, "epochs": 1,
+              "train": {a: list(TRAINING_CONTIGS[a] if full else TRAINING_CONTIGS[a][:6]) for a in assemblies}}
+    if name.startswith("dnabert"):
+        recipe.update(positives=500, negatives=500, batch_size=8, window=1025,
+                      encoder_learning_rate=0.00001, head_learning_rate=0.001, weight_decay=0.01,
+                      pretrained=DNABERT_HASHES)
+    else:
+        strength = name == "moth-strength-v1.pt"
+        recipe.update(positives=30000, negatives=0 if strength else 120000, batch_size=128,
+                      learning_rate=0.00003 if strength else 0.0003, weight_decay=0.0001,
+                      flank_mask="masked" in name, strength_rank=strength)
+        if strength:
+            recipe["parent"] = verify_checkpoint(PROJECT_DIR / "data/checkpoints/moth-occurrence-v1.pt")
+    return recipe
+
+def verify_checkpoint(path):
+    if not path.is_file():
+        raise ValueError(f"missing trained checkpoint: {path}")
+    with path.open("rb") as stream:
+        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+    if checksum != CHECKPOINT_HASHES[path.name]:
+        metadata = path.with_suffix(".json")
+        if not metadata.is_file():
+            raise ValueError(f"checkpoint checksum mismatch: {path}")
+        saved = json.loads(metadata.read_text())
+        if saved.get("sha256") != checksum:
+            raise ValueError(f"checkpoint checksum mismatch: {path}")
+        if saved.get("recipe") != calculate_checkpoint_recipe(path.name):
+            raise ValueError(f"checkpoint recipe differs: {path}")
+    return checksum
+
+def save_checkpoint(path, model, recipe):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    identity = {"recipe": recipe, "torch": str(torch.__version__)}
+    if len(recipe["train"]) == 1:
+        identity["train"] = next(iter(recipe["train"].values()))
+    with tempfile.TemporaryDirectory(prefix=".checkpoint-", dir=path.parent) as temporary:
+        temporary_path = Path(temporary) / "model.pt"
+        torch.save({"state_dict": {name: value.detach().cpu() for name, value in model.state_dict().items()},
+                    "identity": identity}, temporary_path)
+        with temporary_path.open("rb") as stream:
+            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+        metadata = Path(temporary) / "model.json"
+        metadata.write_text(json.dumps({"sha256": checksum, "recipe": recipe}, sort_keys=True))
+        metadata.replace(path.with_suffix(".json"))
+        temporary_path.replace(path)
+
+def collect_training_samples(sequences, participants, contigs, positives, negatives):
     rows_by_chrom = {}
     for row in read_bed_rows(participants / "template.train.bed.gz"):
         rows_by_chrom.setdefault(row[0], []).append(row)
-    contigs = tuple(rows_by_chrom)
-    if not contigs:
-        raise ValueError(f"missing {species} training contigs")
-    negative_samples = max(1, 720000 // len(contigs))
+    test = {row[0] for row in read_bed_rows(participants / "template.test.bed.gz")}
+    if set(rows_by_chrom) & test:
+        raise ValueError("training and test contigs overlap")
+    if not contigs or not set(contigs) <= rows_by_chrom.keys() or not set(contigs) <= sequences.keys():
+        raise ValueError("missing recipe training contigs")
     replicate_rows = []
     for replicate in find_replicate_paths(participants):
         by_chrom = {}
         with open_text(replicate) as stream:
             for line in stream:
                 chrom, a, b, _, count, strand = line.split()[:6]
-                if chrom in rows_by_chrom:
+                if chrom in contigs:
                     by_chrom.setdefault(chrom, []).append((int(a), int(b), float(count), strand))
         replicate_rows.append(by_chrom)
     rng = np.random.default_rng(0)
     chroms, positions, strands, counts, replicated = [], [], [], [], []
-    for chrom in tqdm(contigs, desc=f"{species}: Collecting training examples", ascii=True):
+    for chrom in tqdm(contigs, desc="Collecting training examples", ascii=True):
         position, strand, count, shared = training_samples(
-            participants, chrom, len(sequences[chrom]), rows_by_chrom[chrom], rng, negative_samples,
-            positive_samples=None, replicate_rows=replicate_rows
+            participants, chrom, len(sequences[chrom]), rows_by_chrom[chrom], rng, negatives, positives, replicate_rows
         )
         chroms.append(np.repeat(chrom, len(count)))
         positions.append(position)
         strands.append(strand)
         counts.append(count.astype(np.float32))
         replicated.append(shared)
-    chroms, positions, strands, counts, replicated = map(
-        np.concatenate, (chroms, positions, strands, counts, replicated)
+    result = tuple(map(np.concatenate, (chroms, positions, strands, counts, replicated)))
+    if not len(result[3]) or not (result[3] > 0).any():
+        raise ValueError("no positive training examples")
+    return result
+
+def mask_flanks(encoded, step):
+    width = encoded.shape[-1]
+    flank = (width - 129) // 2
+    rng = np.random.default_rng([0, step])
+    selected = np.flatnonzero(rng.random(len(encoded)) < 0.5)
+    starts = rng.integers(0, flank - 512 + 1, len(selected))
+    right = rng.integers(0, 2, len(selected)).astype(bool)
+    starts = np.where(right, width - 512 - starts, starts)
+    for index, start in zip(selected, starts):
+        encoded[index, :, start:start + 512] = 0
+
+def calculate_strength_targets(chroms, counts):
+    from scipy.stats import rankdata
+    targets = np.empty(len(counts), dtype=np.float32)
+    groups = np.empty(len(counts), dtype=np.int64)
+    for group, chrom in enumerate(np.unique(chroms)):
+        selected = chroms == chrom
+        targets[selected] = rankdata(counts[selected], method="average") / selected.sum()
+        groups[selected] = group
+    return targets, groups
+
+def calculate_strength_loss(predictions, targets, groups):
+    magnitude = F.smooth_l1_loss(torch.sigmoid(predictions), targets)
+    differences = targets[:, None] - targets[None, :]
+    selected = (groups[:, None] == groups[None, :]) & (differences != 0)
+    if not selected.any():
+        return magnitude
+    predicted = predictions[:, None] - predictions[None, :]
+    return magnitude + F.softplus(-differences.sign()[selected] * predicted[selected]).mean()
+
+def train_checkpoint(path, sequences, participants, device, species="Moth"):
+    if path.name in CHECKPOINT_HASHES:
+        recipe = calculate_checkpoint_recipe(path.name)
+    else:
+        contigs = list(dict.fromkeys(row[0] for row in read_bed_rows(participants / "template.train.bed.gz")))
+        recipe = {"train": {species: contigs}, "positives": None, "negatives": max(1, 720000 // max(1, len(contigs))),
+                  "strength_rank": False, "flank_mask": False, "batch_size": 128,
+                  "learning_rate": 0.0003, "weight_decay": 0.0001}
+    contigs = next(iter(recipe["train"].values()))
+    chroms, positions, strands, counts, replicated = collect_training_samples(
+        sequences, participants, contigs, recipe["positives"], recipe["negatives"]
     )
     max_log = float(np.log1p(counts.max()))
     torch.manual_seed(0)
-    model = DilatedProfileCNN().to(device).train()
-    optimizer = torch.optim.AdamW(model.parameters(), lr=0.0003, weight_decay=0.0001)
+    if recipe["strength_rank"]:
+        model = load_checkpoint(path.with_name("moth-occurrence-v1.pt"),
+                                CHECKPOINT_HASHES["moth-occurrence-v1.pt"], device)
+        targets, groups = calculate_strength_targets(chroms, counts)
+    else:
+        model = DilatedProfileCNN().to(device)
+    model.train()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=recipe["learning_rate"], weight_decay=recipe["weight_decay"])
     permutation = np.random.default_rng(0).permutation(len(counts))
-    batch_size = 128
-    for step, start in enumerate(tqdm(range(0, len(counts), batch_size), desc=f"{species}: Training", ascii=True)):
+    batch_size = recipe["batch_size"]
+    for step, start in enumerate(tqdm(range(0, len(counts), batch_size), desc=f"{species}: {path.stem}", ascii=True)):
         indices = permutation[start:start + batch_size]
-        x = torch.from_numpy(encode_profile_examples(
-            sequences, chroms[indices], positions[indices], strands[indices], model.radius
-        )).to(device)
-        y = torch.from_numpy(counts[indices]).to(device)
-        shared = torch.from_numpy(replicated[indices]).to(device)
-        loss = calculate_profile_loss(model(x), y, shared, max_log)
+        encoded = encode_profile_examples(sequences, chroms[indices], positions[indices],
+                                          strands[indices], model.radius)
+        if recipe["flank_mask"]:
+            mask_flanks(encoded, step + 1)
+        raw = model(torch.from_numpy(encoded).to(device))
+        if recipe["strength_rank"]:
+            loss = calculate_strength_loss(raw[:, 1, model.radius], torch.from_numpy(targets[indices]).to(device),
+                                           torch.from_numpy(groups[indices]).to(device))
+        else:
+            loss = calculate_profile_loss(raw, torch.from_numpy(counts[indices]).to(device),
+                                          torch.from_numpy(replicated[indices]).to(device), max_log)
+        if not torch.isfinite(loss):
+            raise RuntimeError("non-finite profile training loss")
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         if step % 250 == 0:
             tqdm.write(f"{species}: step {step}, loss {float(loss.detach().cpu()):.6f}")
-    identity = {
-        "train": list(contigs),
-        "seed": 0, "epochs": 1, "batch_size": batch_size, "channels": 48,
-        "dilations": [2**power for power in range(10)], "receptive_field": 2067,
-        "architecture": "residual-dilated-profile", "torch": str(torch.__version__),
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".checkpoint-", dir=path.parent) as temporary:
-        temporary_path = os.path.join(temporary, "model.pt")
-        torch.save({"state_dict": {name: value.detach().cpu() for name, value in model.state_dict().items()},
-                    "identity": identity}, temporary_path)
-        os.replace(temporary_path, path)
+    save_checkpoint(path, model, recipe)
 
 @torch.inference_mode()
 def predict_moth(model, sequence, start, stop):
@@ -518,6 +644,7 @@ def calculate_profile_scores(model, sequence, start, stop, strength_model=None):
     scores[:, 1] = scores[:, 1, ::-1]
     return scores
 
+# Shared checkpoint verification
 def verify_file(path, checksum):
     if not path.is_file():
         raise ValueError(f"missing pinned model file: {path}; place the file with SHA-256 {checksum} there")
@@ -525,25 +652,6 @@ def verify_file(path, checksum):
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
     if actual != checksum:
         raise ValueError(f"checkpoint checksum mismatch: {path}")
-
-def load_borzoi(directory):
-    for name, checksum in BORZOI_HASHES.items():
-        verify_file(directory / name, checksum)
-    os.environ["HF_HOME"] = str(PROJECT_DIR / "data/hf-home")
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    import borzoi_pytorch
-    from safetensors.torch import load_file
-    targets = Path(borzoi_pytorch.__file__).parent / "precomputed/targets.txt"
-    verify_file(targets, BORZOI_TARGETS_SHA256)
-    with targets.open() as stream:
-        tracks = [row for row in csv.DictReader(stream, delimiter="\t") if row["description"].startswith("CAGE:")]
-    indices = tuple([int(row[""]) for row in tracks if row["identifier"].endswith(strand)] for strand in ("+", "-"))
-    if tuple(map(len, indices)) != (638, 638):
-        raise ValueError("expected 638 paired Borzoi CAGE tracks")
-    model = borzoi_pytorch.Borzoi.from_hparams(**json.loads((directory / "config.json").read_text()))
-    model.load_state_dict(load_file(directory / "model.safetensors"), strict=True)
-    return model.requires_grad_(False).eval(), indices
 
 def calculate_cage_activity(forward, reverse):
     values = (forward + reverse[::-1, :, ::-1]) * 0.5
@@ -580,24 +688,107 @@ def predict_cage(model, indices, sequence, start, stop, cache):
         scores[:, lo - start:hi - start] = activity[:, np.arange(lo - a, hi - a) // 32]
     return scores
 
+def calculate_dnabert_records(tokenizer, sequences, samples):
+    chroms, positions, strands = samples[:3]
+    records = []
+    for chrom, position, reverse in zip(chroms, positions, strands):
+        sequence = sequences[str(chrom)]
+        for radius in (512, 254):
+            start, stop = int(position) - radius, int(position) + radius + 1
+            left, right = max(0, start), min(len(sequence), stop)
+            bases = np.minimum(sequence[left:right], 4).tobytes().translate(bytes.maketrans(bytes(range(5)), b"ACGTN"))
+            text = "N" * (left - start) + bases.decode() + "N" * (stop - right)
+            if reverse:
+                text = text.translate(str.maketrans("ACGTN", "TGCAN"))[::-1]
+            tokens = tokenizer(text, truncation=True, max_length=512, return_offsets_mapping=True)
+            center = next((i for i, (a, b) in enumerate(tokens.pop("offset_mapping")) if a <= radius < b), -1)
+            if center >= 0:
+                records.append((tokens, center))
+                break
+        else:
+            raise ValueError("tokenizer truncated a sampled center after short-context fallback")
+    return records
+
+def train_dnabert_checkpoint(path, assembly, sequences, device):
+    recipe = calculate_checkpoint_recipe(path.name)
+    torch.manual_seed(0)
+    directory = PROJECT_DIR / "data/pretrained/dnabert2-7bce263"
+    if len(recipe["train"]) > 1:
+        # The shared reference run initialized one evaluation CNN per species before loading DNABERT.
+        for _ in recipe["train"]:
+            DilatedProfileCNN()
+    tokenizer, base = load_dnabert(directory)
+    records, samples = {}, {}
+    for name, contigs in recipe["train"].items():
+        dataset = get_dataset(PROJECT_DIR / "data", name)
+        genome = sequences if name == assembly else load_fasta(dataset / "genome/genome.fa.gz")
+        samples[name] = collect_training_samples(genome, dataset / "for_participants", contigs,
+                                                 recipe["positives"], recipe["negatives"])
+        records[name] = calculate_dnabert_records(tokenizer, genome, samples[name])
+        del genome
+    model = nn.Module()
+    model.add_module("base", base)
+    shared = len(recipe["train"]) > 1
+    if shared:
+        model.add_module("heads", nn.ModuleDict({a.replace(".", "_"): nn.Linear(768, 2) for a in samples}))
+        heads = model.heads
+    else:
+        model.add_module("head", nn.Linear(768, 2))
+        heads = {assembly.replace(".", "_"): model.head}
+    model.to(device).train()
+    parameters = model.heads.parameters() if shared else model.head.parameters()
+    optimizer = torch.optim.AdamW([{"params": model.base.parameters(), "lr": recipe["encoder_learning_rate"]},
+                                   {"params": parameters, "lr": recipe["head_learning_rate"]}],
+                                  weight_decay=recipe["weight_decay"])
+    rng = np.random.default_rng(0)
+    orders = {a: rng.permutation(len(sample[3])) for a, sample in samples.items()}
+    max_log = {a: float(np.log1p(sample[3].max())) for a, sample in samples.items()}
+    batch = recipe["batch_size"]
+    total = sum((len(order) + batch - 1) // batch for order in orders.values())
+    with tqdm(total=total, desc=f"Training {path.stem}", ascii=True) as progress:
+        for begin in range(0, max(map(len, orders.values())), batch):
+            for name, order in orders.items():
+                indices = order[begin:begin + batch]
+                if not len(indices):
+                    continue
+                tokens = tokenizer.pad([records[name][i][0] for i in indices], return_tensors="pt").to(device)
+                centers = torch.tensor([records[name][i][1] for i in indices], device=device)
+                hidden = model.base(**tokens)[0]
+                raw = heads[name.replace(".", "_")](hidden[torch.arange(len(indices), device=device), centers])
+                counts, replicated = samples[name][3:5]
+                loss = calculate_profile_loss(raw[:, :, None], torch.from_numpy(counts[indices]).to(device),
+                                              torch.from_numpy(replicated[indices]).to(device), max_log[name])
+                if not torch.isfinite(loss):
+                    raise RuntimeError("non-finite DNABERT training loss")
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+                progress.update(1)
+                if progress.n % 100 == 1 or progress.n == total:
+                    tqdm.write(f"{path.stem}: step {progress.n}, loss {float(loss.detach().cpu()):.6f}")
+    save_checkpoint(path, model, recipe)
+
+def prepare_checkpoints(run, assembly, sequences, participants, device):
+    for key in ("cnn", "strength", "fallback", "dnabert"):
+        if key not in run:
+            continue
+        path = PROJECT_DIR / "data/checkpoints" / run[key]
+        if not path.is_file():
+            print(f"Training missing {path.name} on {device}...", flush=True)
+            torch.set_num_threads(4)
+            if key == "dnabert":
+                train_dnabert_checkpoint(path, assembly, sequences, device)
+            else:
+                train_checkpoint(path, sequences, participants, device, run["species"].title())
+        verify_checkpoint(path)
+
 def load_fusion(run, assembly, device):
     data = PROJECT_DIR / "data"
-    os.environ["HF_HOME"] = str(data / "hf-home")
-    os.environ["HF_MODULES_CACHE"] = str(data / "hf-home/modules")
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    directory = data / "pretrained/dnabert2-7bce263"
-    for name, checksum in DNABERT_HASHES.items():
-        verify_file(directory / name, checksum)
     for key in ("cnn", "dnabert", "strength", "fallback"):
         if key in run:
-            path = data / "checkpoints" / run[key]
-            if not path.is_file():
-                print(f"\033[38;5;208mCheckpoint not found: {path}\033[0m", flush=True)
-            verify_file(path, CHECKPOINT_HASHES[run[key]])
-    from transformers import AutoModel, AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True, trust_remote_code=True)
-    base = AutoModel.from_pretrained(directory, local_files_only=True, trust_remote_code=True)
+            verify_checkpoint(data / "checkpoints" / run[key])
+    tokenizer, base = load_dnabert(data / "pretrained/dnabert2-7bce263")
     saved = torch.load(data / "checkpoints" / run["dnabert"], map_location="cpu", weights_only=True)
     state = saved["state_dict"]
     base.load_state_dict({k.removeprefix("base."): v for k, v in state.items() if k.startswith("base.")})
@@ -646,27 +837,17 @@ def predict_dnabert(model, tokenizer, sequence, start, stop, device):
             dense[:, strand, lo - start:hi - start] = scores[:, lo - a:hi - a]
     return dense
 
+# Species-specific score fusion
 def quantize_scores(values):
     return np.rint(np.clip(values, 0, 1) * 100000).astype(np.int32) / 100000
 
-def calculate_fusion(cnn, bert, species, puffin=None, balanced=None):
-    missing = np.isnan(bert[0])
-    bert = bert.copy()
-    bert[:, missing] = quantize_scores(cnn).astype(np.float32)[:, missing]
-    if species == "octopus":
-        # Research fused float32 token outputs before the final five-decimal write.
-        reference = quantize_scores(cnn).astype(np.float32)
-        values = np.sqrt(bert[0] * reference[0]) * np.clip(reference[1] / np.maximum(reference[0], 1e-6), 0, 1)
-    else:
-        occurrence, joint = quantize_scores(bert)
-        if species == "moth":
-            values = np.sqrt(balanced * occurrence)
-        else:
-            strength = np.divide(joint, occurrence, out=np.zeros_like(joint), where=occurrence > 0)
-            cross = quantize_scores(np.sqrt(quantize_scores(cnn[0]) * occurrence) * np.clip(strength, 0, 1))
-            values = np.sqrt(puffin * cross)
-    return np.rint(np.clip(values, 0, 1) * 100000).astype(np.int32)
+# Octopus: DNABERT occurrence and CNN strength
+def calculate_octopus_fusion(cnn, bert):
+    # Research fused float32 token outputs before the final five-decimal write.
+    reference = quantize_scores(cnn).astype(np.float32)
+    return np.sqrt(bert[0] * reference[0]) * np.clip(reference[1] / np.maximum(reference[0], 1e-6), 0, 1)
 
+# Moth: balanced CNN strength and DNABERT occurrence
 def calculate_balanced_scores(original, refined):
     occurrence, joint = quantize_scores(original)
     refined_joint = quantize_scores(refined)[1]
@@ -675,12 +856,89 @@ def calculate_balanced_scores(original, refined):
     return quantize_scores((quantize_scores(occurrence * np.clip(first, 0, 1)**2) +
                             quantize_scores(occurrence * np.clip(second, 0, 1)**2)) / 2)
 
-def write_fusion(sequences, rows, models, run, output_path):
+def calculate_moth_fusion(bert, balanced):
+    occurrence = quantize_scores(bert)[0]
+    return np.sqrt(balanced * occurrence)
+
+# Dogfish: Puffin, CNN, and DNABERT
+def calculate_dogfish_fusion(cnn, bert, puffin):
+    occurrence, joint = quantize_scores(bert)
+    strength = np.divide(joint, occurrence, out=np.zeros_like(joint), where=occurrence > 0)
+    cross = quantize_scores(np.sqrt(quantize_scores(cnn[0]) * occurrence) * np.clip(strength, 0, 1))
+    return np.sqrt(puffin * cross)
+
+def calculate_fusion(cnn, bert, species, puffin=None, balanced=None):
+    missing = np.isnan(bert[0])
+    bert = bert.copy()
+    bert[:, missing] = quantize_scores(cnn).astype(np.float32)[:, missing]
+    if species == "octopus":
+        values = calculate_octopus_fusion(cnn, bert)
+    elif species == "moth":
+        values = calculate_moth_fusion(bert, balanced)
+    else:
+        values = calculate_dogfish_fusion(cnn, bert, puffin)
+    return np.rint(np.clip(values, 0, 1) * 100000).astype(np.int32)
+
+# Bug and octopus: profile CNN occurrence
+def calculate_occurrence_block(models, sequence, start, stop):
+    return predict_moth(models["cnn"], sequence, start, stop)
+
+# Octopus: optional CNN and DNABERT fusion path
+def calculate_octopus_block(models, sequence, start, stop, device):
+    cnn = calculate_profile_scores(models["cnn"], sequence, start, stop)
+    bert = predict_dnabert(models["bert"], models["tokenizer"], sequence, start, stop, device)
+    return calculate_fusion(cnn, bert, "octopus", None, None)
+
+# Oyster: Puffin initiation
+def calculate_oyster_block(models, sequence, start, stop):
+    puffin = predict_chunk(models["puffin"], sequence, start, stop).astype(np.float64)
+    return np.rint(quantize_scores(puffin / (1 + puffin)) * 100000).astype(np.int32)
+
+# Moth: separate strength and fallback CNN checkpoints
+def calculate_moth_block(models, sequence, start, stop, device):
+    cnn = calculate_profile_scores(models["cnn"], sequence, start, stop)
+    bert = predict_dnabert(models["bert"], models["tokenizer"], sequence, start, stop, device)
+    refined = calculate_profile_scores(models["cnn"], sequence, start, stop, models["strength"])
+    balanced = calculate_balanced_scores(cnn, refined)
+    fallback = calculate_profile_scores(models["fallback"], sequence, start, stop)
+    return calculate_fusion(fallback, bert, "moth", None, balanced)
+
+# Dogfish: profile CNN, DNABERT, and Puffin
+def calculate_dogfish_block(models, sequence, start, stop, device):
+    cnn = calculate_profile_scores(models["cnn"], sequence, start, stop)
+    bert = predict_dnabert(models["bert"], models["tokenizer"], sequence, start, stop, device)
+    puffin = predict_chunk(models["puffin"], sequence, start, stop).astype(np.float64)
+    puffin = quantize_scores(puffin / (1 + puffin))
+    return calculate_fusion(cnn, bert, "dogfish", puffin, None)
+
+# Shared block selection and optional oyster/dogfish Borzoi CAGE
+def calculate_block_scores(models, run, sequence, start, stop, device, cache):
+    if run.get("algorithm") == "occurrence":
+        scores = calculate_occurrence_block(models, sequence, start, stop)
+    elif run["species"] == "octopus":
+        scores = calculate_octopus_block(models, sequence, start, stop, device)
+    elif run["species"] == "oyster":
+        scores = calculate_oyster_block(models, sequence, start, stop)
+    elif run["species"] == "moth":
+        scores = calculate_moth_block(models, sequence, start, stop, device)
+    else:
+        scores = calculate_dogfish_block(models, sequence, start, stop, device)
+    if run.get("borzoi"):
+        activity = predict_cage(*models["borzoi"], sequence, start, stop, cache)
+        scores = np.rint(np.sqrt(scores / 100000 * activity) * 100000).astype(np.int32)
+    return scores
+
+# Prediction output and resume cache
+def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=False):
     device = next(models["cnn" if "cnn" in models else "puffin"].parameters()).device
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cache = output_path.with_suffix(".blocks")
     cache.mkdir(exist_ok=True)
-    identity = {"run": run, "checkpoints": CHECKPOINT_HASHES, "rows": rows,
+    checkpoints = dict(CHECKPOINT_HASHES)
+    for key in ("cnn", "strength", "fallback", "dnabert"):
+        if key in run:
+            checkpoints[run[key]] = verify_checkpoint(PROJECT_DIR / "data/checkpoints" / run[key])
+    identity = {"run": run, "checkpoints": checkpoints, "rows": rows,
                 "code": hashlib.sha256(open(__file__, "rb").read()).hexdigest(),
                 "sequences": {c: hashlib.sha256(sequences[c]).hexdigest() for c in {r[0] for r in rows}}}
     if run.get("borzoi"):
@@ -696,9 +954,12 @@ def write_fusion(sequences, rows, models, run, output_path):
             "872a8a116128b965b769b97c9edbd611db41d6ec95d8f957d794e2a178425ac2",
         ):
             previous.update(code=json.loads(identity)["code"], checkpoints=CHECKPOINT_HASHES)
+        if ignore_script_hash:
+            previous["code"] = json.loads(identity)["code"]
         if json.dumps(previous, sort_keys=True) != identity:
             raise ValueError(f"prediction resume identity differs: {cache}")
-    stamp.write_text(identity)
+    if not ignore_script_hash or not stamp.exists():
+        stamp.write_text(identity)
     count = sum(b - a for _, a, b, _ in rows)
     partial = output_path.with_suffix(".partial.npy")
     output = np.lib.format.open_memmap(partial, mode="w+", dtype=np.int32, shape=(count,))
@@ -720,26 +981,7 @@ def write_fusion(sequences, rows, models, run, output_path):
         else:
             sequence = sequences[chrom]
             b = min(a + 15360, len(sequence))
-            if run.get("algorithm") == "occurrence":
-                scores = predict_moth(models["cnn"], sequence, a, b)
-            elif run["species"] == "oyster":
-                puffin = predict_chunk(models["puffin"], sequence, a, b).astype(np.float64)
-                scores = np.rint(quantize_scores(puffin / (1 + puffin)) * 100000).astype(np.int32)
-            else:
-                cnn = calculate_profile_scores(models["cnn"], sequence, a, b)
-                bert = predict_dnabert(models["bert"], models["tokenizer"], sequence, a, b, device)
-                puffin = balanced = None
-                if run["species"] == "moth":
-                    refined = calculate_profile_scores(models["cnn"], sequence, a, b, models["strength"])
-                    balanced = calculate_balanced_scores(cnn, refined)
-                    cnn = calculate_profile_scores(models["fallback"], sequence, a, b)
-                elif run["species"] == "dogfish":
-                    puffin = predict_chunk(models["puffin"], sequence, a, b).astype(np.float64)
-                    puffin = quantize_scores(puffin / (1 + puffin))
-                scores = calculate_fusion(cnn, bert, run["species"], puffin, balanced)
-            if run.get("borzoi"):
-                activity = predict_cage(*models["borzoi"], sequence, a, b, cache / chrom)
-                scores = np.rint(np.sqrt(scores / 100000 * activity) * 100000).astype(np.int32)
+            scores = calculate_block_scores(models, run, sequence, a, b, device, cache / chrom)
             temporary = path.with_suffix(".partial.npy")
             np.save(temporary, scores, allow_pickle=False)
             temporary.replace(path)
@@ -802,13 +1044,61 @@ def write_puffin(sequences, rows, model, probe, assembly, output_path):
     output.flush()
     return count
 
-def run_model(dataset, output_path):
-    dataset_name = dataset.name
-    run = PROFILE_RUNS.get(dataset_name)
+# Model loading for the current species run
+def load_run_models(run, assembly, device):
+    if run["algorithm"] == "fusion":
+        models = load_fusion(run, assembly, device)
+    elif run["algorithm"] == "occurrence":
+        checkpoint = PROJECT_DIR / "data/checkpoints" / run["cnn"]
+        verify_checkpoint(checkpoint)
+        models = {"cnn": load_checkpoint(checkpoint, CHECKPOINT_HASHES[run["cnn"]], device)}
+    else:
+        models = {"puffin": load_puffin(PROJECT_DIR / "data/pretrained")}
+    if run.get("borzoi"):
+        models["borzoi"] = load_borzoi(PROJECT_DIR / "data/pretrained/borzoi")
+    return models
+
+# Optional profile CNN training for an occurrence run without a pinned checkpoint
+def run_local_occurrence(sequences, rows, participants, run, assembly, output_path, device):
+    run_tag = calculate_run_tag(PROJECT_DIR / "data", run)
+    checksum = run["checkpoint_hash"] if run_tag.endswith(f'-v{run["version"]}') else None
+    checkpoint = PROJECT_DIR / "data" / "checkpoints" / f"{run_tag}.pt"
+    model = load_checkpoint(checkpoint, checksum, device)
+    if model is None:
+        print(f"Training local {run_tag} on {device}...", flush=True)
+        train_checkpoint(checkpoint, sequences, participants, device, species=run["species"].title())
+        model = load_checkpoint(checkpoint, checksum, device)
+    else:
+        print(f"Loaded {run_tag} on {device} without retraining.", flush=True)
+    return write_puffin(sequences, rows, model, None, assembly, output_path)
+
+# Optional Puffin probe path
+def run_puffin_probe(sequences, rows, participants, run, assembly, output_path):
+    print(f"Loading Puffin checkpoint for {assembly}...", flush=True)
+    model = load_puffin(PROJECT_DIR / "data" / "pretrained")
+    print(f"Loaded Puffin checkpoint for {assembly}.", flush=True)
+    probe = fit_probe(sequences, participants, model, assembly) if run["algorithm"] == "probe" else None
+    print(f"Writing {assembly} predictions...", flush=True)
+    return write_puffin(sequences, rows, model, probe, assembly, output_path)
+
+# Shared context baseline
+def run_context_baseline(sequences, participants, assembly, output_path):
+    core_scores, flank_scores = fit_model(
+        sequences, participants / "template.train.bed.gz", find_replicate_paths(participants), assembly
+    )
+    print(f"Writing {assembly} predictions...", flush=True)
+    return write_predictions(
+        sequences, participants / "template.test.bed.gz", core_scores, flank_scores, output_path
+    )
+
+# Training and prediction dispatch for all five species
+def run_model(dataset, output_path, ignore_script_hash=False):
+    assembly = dataset.name
+    run = PROFILE_RUNS.get(assembly)
     participants = dataset / "for_participants"
-    print(f"Loading {dataset_name} genome...", flush=True)
+    print(f"Loading {assembly} genome...", flush=True)
     sequences = load_fasta(dataset / "genome" / "genome.fa.gz")
-    print(f"Loaded {dataset_name} genome: {len(sequences):,} sequences.", flush=True)
+    print(f"Loaded {assembly} genome: {len(sequences):,} sequences.", flush=True)
     if run and run["algorithm"] == "context":
         train = {c for c, a, b, s in read_bed_rows(participants / "template.train.bed.gz")}
         test = {c for c, a, b, s in read_bed_rows(participants / "template.test.bed.gz")}
@@ -821,43 +1111,16 @@ def run_model(dataset, output_path):
             raise ValueError("training and test contigs overlap")
         if run["algorithm"] in ("fusion", "cage") or "cnn" in run:
             device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
-            if run["algorithm"] == "fusion":
-                models = load_fusion(run, dataset_name, device)
-            elif run["algorithm"] == "occurrence":
-                checkpoint = PROJECT_DIR / "data/checkpoints" / run["cnn"]
-                verify_file(checkpoint, CHECKPOINT_HASHES[run["cnn"]])
-                models = {"cnn": load_checkpoint(checkpoint, CHECKPOINT_HASHES[run["cnn"]], device)}
-            else:
-                models = {"puffin": load_puffin(PROJECT_DIR / "data/pretrained")}
-            if run.get("borzoi"):
-                models["borzoi"] = load_borzoi(PROJECT_DIR / "data/pretrained/borzoi")
+            prepare_checkpoints(run, assembly, sequences, participants, device)
+            models = load_run_models(run, assembly, device)
+            if ignore_script_hash:
+                return write_fusion(sequences, rows, models, run, output_path, True)
             return write_fusion(sequences, rows, models, run, output_path)
         if run["algorithm"] == "occurrence":
-            run_tag = calculate_run_tag(PROJECT_DIR / "data", run)
-            checksum = run["checkpoint_hash"] if run_tag.endswith(f'-v{run["version"]}') else None
             device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
-            checkpoint = PROJECT_DIR / "data" / "checkpoints" / f"{run_tag}.pt"
-            model = load_checkpoint(checkpoint, checksum, device)
-            if model is None:
-                print(f"Training local {run_tag} on {device}...", flush=True)
-                train_checkpoint(checkpoint, sequences, participants, device, species=run["species"].title())
-                model = load_checkpoint(checkpoint, checksum, device)
-            else:
-                print(f"Loaded {run_tag} on {device} without retraining.", flush=True)
-            return write_puffin(sequences, rows, model, None, dataset_name, output_path)
-        print(f"Loading Puffin checkpoint for {dataset_name}...", flush=True)
-        model = load_puffin(PROJECT_DIR / "data" / "pretrained")
-        print(f"Loaded Puffin checkpoint for {dataset_name}.", flush=True)
-        probe = fit_probe(sequences, participants, model, dataset_name) if run["algorithm"] == "probe" else None
-        print(f"Writing {dataset_name} predictions...", flush=True)
-        return write_puffin(sequences, rows, model, probe, dataset_name, output_path)
-    core_scores, flank_scores = fit_model(
-        sequences, participants / "template.train.bed.gz", find_replicate_paths(participants), dataset_name
-    )
-    print(f"Writing {dataset_name} predictions...", flush=True)
-    return write_predictions(
-        sequences, participants / "template.test.bed.gz", core_scores, flank_scores, output_path
-    )
+            return run_local_occurrence(sequences, rows, participants, run, assembly, output_path, device)
+        return run_puffin_probe(sequences, rows, participants, run, assembly, output_path)
+    return run_context_baseline(sequences, participants, assembly, output_path)
 
 def get_dataset(data_root, assembly):
     dataset = data_root / "extracted" / assembly
@@ -865,22 +1128,25 @@ def get_dataset(data_root, assembly):
         raise ValueError(f"missing or incomplete prepared dataset: {dataset}; run prepare.py")
     return dataset
 
-def build_predictions(data_root, assemblies=ASSEMBLIES):
+def build_predictions(data_root, assemblies=ASSEMBLIES, ignore_script_hash=False):
     for assembly in assemblies:
         run_tag = calculate_run_tag(data_root, PROFILE_RUNS[assembly]) if assembly in PROFILE_RUNS else "context-v1"
         output_path = data_root / "predictions" / f"{run_tag}.{assembly}.predictions.npy"
-        line_count = run_model(get_dataset(data_root, assembly), output_path)
+        dataset = get_dataset(data_root, assembly)
+        line_count = run_model(dataset, output_path, True) if ignore_script_hash else run_model(dataset, output_path)
         print(f"{assembly}\t{line_count}\t{output_path}\n")
 
 def train_models(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) > 1 or argv and argv[0] not in SPECIES_ASSEMBLIES:
-        print_error(f"usage: train.py [{'|'.join(SPECIES_ASSEMBLIES)}]")
+    ignore_script_hash = "--ignore-script-hash" in argv
+    species = [argument.title() for argument in argv if argument != "--ignore-script-hash"]
+    if len(species) > 1 or species and species[0] not in SPECIES_ASSEMBLIES:
+        print_error(f"usage: train.py [{'|'.join(SPECIES_ASSEMBLIES)}] [--ignore-script-hash]")
         return 2
-    assemblies = ASSEMBLIES if not argv else (SPECIES_ASSEMBLIES[argv[0]],)
+    assemblies = ASSEMBLIES if not species else (SPECIES_ASSEMBLIES[species[0]],)
     data_root = PROJECT_DIR / "data"
     try:
-        build_predictions(data_root, assemblies)
+        build_predictions(data_root, assemblies, ignore_script_hash=ignore_script_hash)
     except (OSError, ValueError, RuntimeError) as error:
         print_error(error)
         return 1

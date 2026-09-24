@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import os
 import sys
 import zlib
 
@@ -9,8 +10,9 @@ from common import PROFILE_RUNS, PROJECT_DIR, SPECIES_ASSEMBLIES, calculate_run_
 
 MAX_SUBMISSION_SIZE = 1_000_000_000
 MAX_RELATIVE_ERROR_PPM = 20
-ERROR_STEPS = (0, 5, 10, 20, 30, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 2000, 5000, 10000)
+ERROR_STEPS = (50, 75)
 CHUNK = 1_000_000
+WORKERS = min(8, os.cpu_count() or 1)
 
 def compact_prediction(value, max_relative_error_ppm=MAX_RELATIVE_ERROR_PPM):
     for step in (1000, 500, 200, 100, 50, 20, 10, 5, 2):
@@ -31,7 +33,7 @@ def compact_predictions(values, lengths=_COMPACT_LENGTHS, encoded=_COMPACT_BYTES
     return encoded[values][np.arange(8) < sizes[:, None]].tobytes()
 
 def write_submission(predictions_path, output_path, description="Compressing submission", position=None, exact=False,
-                     max_relative_error_ppm=MAX_RELATIVE_ERROR_PPM):
+                     max_relative_error_ppm=MAX_RELATIVE_ERROR_PPM, compression_level=9, workers=WORKERS):
     predictions = np.load(predictions_path, mmap_mode="r", allow_pickle=False)
     if predictions.ndim != 1 or not np.issubdtype(predictions.dtype, np.integer):
         raise ValueError(f"expected a one-dimensional integer prediction array: {predictions_path}")
@@ -43,21 +45,24 @@ def write_submission(predictions_path, output_path, description="Compressing sub
         encoded = np.frombuffer(b"".join(value.ljust(8, b"\0") for value in compact), dtype=np.uint8).reshape(-1, 8)
     else:
         lengths, encoded = _COMPACT_LENGTHS, _COMPACT_BYTES
-    with output_path.open("wb") as raw:
-        compressor = zlib.compressobj(level=9, wbits=31, memLevel=9)
+    def compress_chunk(start):
+        values = np.asarray(predictions[start:start + CHUNK])
+        if np.any(values < 0) or np.any(values > 100_000):
+            raise ValueError(f"prediction outside [0, 100000]: {predictions_path}")
+        data = formatted[values].tobytes() if exact else compact_predictions(values, lengths, encoded)
+        compressor = zlib.compressobj(level=compression_level, wbits=31, memLevel=9)
+        return compressor.compress(data) + compressor.flush()
+    with output_path.open("wb") as raw, ThreadPoolExecutor(max_workers=workers) as executor:
         with tqdm(total=len(predictions), desc=description, unit="positions", ascii=True,
                   position=position) as progress:
-            for start in range(0, len(predictions), CHUNK):
-                values = np.asarray(predictions[start:start + CHUNK])
-                if np.any(values < 0) or np.any(values > 100_000):
-                    raise ValueError(f"prediction outside [0, 100000]: {predictions_path}")
-                data = formatted[values].tobytes() if exact else compact_predictions(values, lengths, encoded)
-                raw.write(compressor.compress(data))
-                progress.update(len(values))
-        raw.write(compressor.flush())
+            for batch in range(0, len(predictions) or 1, CHUNK * workers):
+                starts = range(batch, min(batch + CHUNK * workers, len(predictions) or 1), CHUNK)
+                for start, data in zip(starts, executor.map(compress_chunk, starts)):
+                    raw.write(data)
+                    progress.update(min(CHUNK, len(predictions) - start))
     return len(predictions)
 
-def build_species_submission(data_root, assembly, position=None):
+def build_species_submission(data_root, assembly, position=None, workers=WORKERS):
     run = PROFILE_RUNS[assembly]
     run_tag = calculate_run_tag(data_root, run)
     species = run["species"].title()
@@ -69,13 +74,14 @@ def build_species_submission(data_root, assembly, position=None):
     output_path = data_root / "submissions" / f"{run_tag}.{species}.{assembly}.predictions.txt.gz"
     tqdm.write(f"{assembly}: Writing submission archive...")
     temporary = output_path.with_name(f".{output_path.name}.tmp")
-    errors = (None, *ERROR_STEPS) if run["algorithm"] in ("occurrence", "probe", "fusion", "cage") else ERROR_STEPS[3:]
+    initial_error = None if run["algorithm"] in ("occurrence", "probe", "fusion", "cage") else MAX_RELATIVE_ERROR_PPM
     try:
-        for error in errors:
+        for error in (initial_error, *ERROR_STEPS):
             line_count = write_submission(predictions_path, temporary, f"{species}: Compressing", position,
-                                          exact=error is None, max_relative_error_ppm=error or 0)
+                                          exact=error is None, max_relative_error_ppm=error or 0, workers=workers)
             size = temporary.stat().st_size
-            tqdm.write(f"{assembly}: {size} bytes at {'exact' if error is None else f'{error} ppm'} precision")
+            precision = "exact" if error is None else f"{error} ppm"
+            tqdm.write(f"{assembly}: {size} bytes at {precision} precision, gzip 9")
             if size < MAX_SUBMISSION_SIZE:
                 temporary.replace(output_path)
                 break
@@ -92,7 +98,8 @@ def build_submission(data_root, assemblies=tuple(PROFILE_RUNS)):
         results = [build_species_submission(data_root, assemblies[0])]
     else:
         with ThreadPoolExecutor(max_workers=len(assemblies)) as executor:
-            futures = [executor.submit(build_species_submission, data_root, assembly, position)
+            futures = [executor.submit(build_species_submission, data_root, assembly, position,
+                                       max(1, WORKERS // len(assemblies)))
                        for position, assembly in enumerate(assemblies)]
             results = [future.result() for future in futures]
     for result in results:
@@ -103,6 +110,7 @@ def build_submission(data_root, assemblies=tuple(PROFILE_RUNS)):
 
 def generate_submission(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    argv = [species.title() for species in argv]
     if len(argv) > 1 or argv and argv[0] not in SPECIES_ASSEMBLIES:
         print_error(f"usage: submission.py [{'|'.join(SPECIES_ASSEMBLIES)}]")
         return 2
