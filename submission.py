@@ -81,9 +81,8 @@ def build_species_submission(data_root, assembly, position=None, workers=WORKERS
     output_path = data_root / "submissions" / f"{run_tag}.{species}.{assembly}.predictions.txt.gz"
     tqdm.write(f"{assembly}: Writing submission archive...")
     temporary = output_path.with_name(f".{output_path.name}.tmp")
-    initial_error = None if run["algorithm"] in ("occurrence", "probe", "fusion", "cage") else MAX_RELATIVE_ERROR_PPM
     try:
-        for error in (initial_error, *ERROR_STEPS):
+        for error in (None, *ERROR_STEPS):
             line_count = write_submission(predictions_path, temporary, f"{species}: Compressing", position,
                                           exact=error is None, max_relative_error_ppm=error or 0, workers=workers)
             size = temporary.stat().st_size

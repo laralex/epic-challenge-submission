@@ -9,39 +9,34 @@ BORZOI_REVISION = "521db103372769581b8d1d616e6a3b496da490c5"
 PROFILE_RUNS = {
     "ASM119413v2": {
         "species": "octopus",
-        "algorithm": "occurrence",
         "version": 3,
-        "cnn": "octopus-masked-full-v3.pt",
+        "cnn": "octopus-v3-main.pt",
     },
     "Ofas_2.0": {
         "species": "bug",
-        "algorithm": "occurrence",
         "version": 3,
-        "cnn": "bug-masked-full-v3.pt",
+        "cnn": "bug-v3-main.pt",
     },
     "cgigas_uk_roslin_v1": {
         "species": "oyster",
-        "algorithm": "cage",
         "version": 1,
         "borzoi": True,
     },
     "ilPloInte3.2": {
         "species": "moth",
-        "algorithm": "fusion",
         "version": 6,
-        "cnn": "moth-occurrence-full-v6.pt",
-        "fallback": "moth-cnn-full-v6.pt",
-        "strength": "moth-strength-full-v6.pt",
-        "dnabert": "dnabert-moth-full-v6.pt",
-        "tree": "moth-multidepth-tree-full-v6.joblib",
+        "cnn": "moth-v6-main.pt",
+        "fallback": "moth-v6-fallback.pt",
+        "strength": "moth-v6-strength.pt",
+        "dnabert": "moth-v6-encoder.pt",
+        "tree": "moth-v6-tree.joblib",
     },
     "sSquSuc5.hap2": {
         "species": "dogfish",
-        "algorithm": "fusion",
         "version": 5,
         "borzoi": True,
-        "cnn": "dogfish-cnn-full-v5.pt",
-        "dnabert": "dnabert-shared-full-v5.pt",
+        "cnn": "dogfish-v5-main.pt",
+        "dnabert": "dogfish-v5-encoder.pt",
     },
 }
 
@@ -64,7 +59,7 @@ DNABERT_HASHES = {
 }
 
 def calculate_run_tag(run):
-    return f'{run["species"]}-{run["algorithm"]}-v{run["version"]}'
+    return f'{run["species"]}-v{run["version"]}'
 
 SPECIES_ASSEMBLIES = {run["species"].title(): assembly for assembly, run in PROFILE_RUNS.items()}
 

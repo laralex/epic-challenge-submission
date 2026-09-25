@@ -512,7 +512,7 @@ def calculate_checkpoint_recipe(name):
             raise ValueError("training and test contigs overlap or training is empty")
     recipe = {"version": PROFILE_RUNS[assembly]["version"], "checkpoint": name, "seed": 0, "epochs": 1,
               "train": train}
-    if name.startswith("dnabert"):
+    if name == PROFILE_RUNS[assembly].get("dnabert"):
         # Divide the shared sample budget across all training contigs; cap small assemblies at 500 per contig.
         oyster_sample_budget = 1500
         other_sample_budget = 3000
@@ -541,7 +541,7 @@ def calculate_checkpoint_recipe(name):
                       negatives=0 if strength else min(negative_samples_per_contig,
                       max(min_samples_per_contig, negative_samples_per_contig * budget // count)), batch_size=128,
                       learning_rate=0.00003 if strength else 0.0003, weight_decay=0.0001,
-                      flank_mask="masked" in name, strength_rank=strength)
+                      flank_mask=assembly in ("ASM119413v2", "Ofas_2.0"), strength_rank=strength)
         if strength:
             recipe["parent"] = verify_checkpoint(PROJECT_DIR / "data/checkpoints" / PROFILE_RUNS["ilPloInte3.2"]["cnn"])
     return recipe
@@ -826,11 +826,17 @@ def predict_cage(model, indices, sequence, start, stop, cache):
     bin_width = 32
     output_bins = output_span // bin_width
     for a in range(start // output_span * output_span, stop, output_span):
-        path = cache / f"{a}.npy"
-        checksum = path.with_suffix(".sha256")
-        if path.exists() and checksum.exists():
-            verify_file(path, checksum.read_text())
-            activity = np.load(path, allow_pickle=False)
+        index = a // output_span
+        path = cache / f"{index // 10 * 10}-{index // 10 * 10 + 9}.npy"
+        group = np.load(path, allow_pickle=False) if path.exists() else np.full((10, 2, output_bins), np.nan)
+        if group.shape != (10, 2, output_bins):
+            raise ValueError(f"invalid CAGE prediction cache: {path}")
+        slot = index % 10
+        old = cache / f"{a}.npy"
+        if np.isfinite(group[slot]).all():
+            activity = group[slot]
+        elif old.exists():
+            activity = np.load(old, allow_pickle=False)
         else:
             left = a - left_context
             encoded = np.zeros((1, BASE_COUNT, input_span), dtype=np.float32)
@@ -842,10 +848,15 @@ def predict_cage(model, indices, sequence, start, stop, cache):
             forward = model(x)[0, indices[0] + indices[1]].cpu().numpy().reshape(2, len(indices[0]), output_bins)
             reverse = model(x.flip([1, 2]))[0, indices[0] + indices[1]].cpu().numpy().reshape(forward.shape)
             activity = calculate_cage_activity(forward, reverse)
+        if not np.isfinite(group[slot]).all():
+            if activity.shape != (2, output_bins):
+                raise ValueError(f"invalid CAGE prediction cache: {old}")
+            group[slot] = activity
             partial = path.with_suffix(".partial.npy")
-            np.save(partial, activity, allow_pickle=False)
+            np.save(partial, group, allow_pickle=False)
             partial.replace(path)
-            checksum.write_text(hashlib.sha256(path.read_bytes()).hexdigest())
+        old.unlink(missing_ok=True)
+        old.with_suffix(".sha256").unlink(missing_ok=True)
         lo, hi = max(start, a), min(stop, a + output_span)
         scores[:, lo - start:hi - start] = activity[:, np.arange(lo - a, hi - a) // bin_width]
     return scores
@@ -1099,7 +1110,7 @@ def calculate_dogfish_block(models, sequence, start, stop, device):
 
 # Shared block selection and optional oyster/dogfish Borzoi CAGE
 def calculate_block_scores(models, run, sequence, start, stop, device, cache):
-    if run.get("algorithm") == "occurrence":
+    if "cnn" in run and "dnabert" not in run:
         scores = calculate_occurrence_block(models, sequence, start, stop)
     elif run["species"] == "octopus":
         scores = calculate_octopus_block(models, sequence, start, stop, device)
@@ -1148,22 +1159,37 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
             lo, hi = max(start, a), min(stop, a + PROFILE_BLOCK)
             blocks.setdefault((chrom, a), []).append((offset, int(strand == "-"), lo - a, hi - a))
             offset += hi - lo
-    for index, ((chrom, a), segments) in enumerate(tqdm(blocks.items(), desc="Predicting", ascii=True)):
-        path = cache / f"{index}.npy"
-        checksum = path.with_suffix(".sha256")
-        if path.exists() and checksum.exists():
-            verify_file(path, checksum.read_text())
-            scores = np.load(path, allow_pickle=False)
+    items = list(blocks.items())
+    for first in tqdm(range(0, len(items), 10), desc="Predicting", ascii=True):
+        group = items[first:first + 10]
+        lengths = [min(a + PROFILE_BLOCK, len(sequences[chrom])) - a for (chrom, a), _ in group]
+        path = cache / f"{first}-{first + len(group) - 1}.npy"
+        if path.exists():
+            packed = np.load(path, allow_pickle=False)
         else:
-            sequence = sequences[chrom]
-            b = min(a + PROFILE_BLOCK, len(sequence))
-            scores = calculate_block_scores(models, run, sequence, a, b, device, cache / chrom)
+            values = []
+            for index, ((chrom, a), _), length in zip(range(first, first + len(group)), group, lengths):
+                old = cache / f"{index}.npy"
+                scores = (np.load(old, allow_pickle=False) if old.exists() else
+                          calculate_block_scores(models, run, sequences[chrom], a, a + length, device, cache / chrom))
+                if scores.shape != (2, length):
+                    raise ValueError(f"invalid prediction cache: {old}")
+                values.append(scores)
+            packed = np.concatenate(values, axis=1)
             temporary = path.with_suffix(".partial.npy")
-            np.save(temporary, scores, allow_pickle=False)
+            np.save(temporary, packed, allow_pickle=False)
             temporary.replace(path)
-            checksum.write_text(hashlib.sha256(path.read_bytes()).hexdigest())
-        for offset, strand, lo, hi in segments:
-            output[offset:offset + hi - lo] = scores[strand, lo:hi]
+        if packed.shape != (2, sum(lengths)):
+            raise ValueError(f"invalid prediction cache: {path}")
+        position = 0
+        for ((chrom, a), segments), length in zip(group, lengths):
+            for offset, strand, lo, hi in segments:
+                output[offset:offset + hi - lo] = packed[strand, position + lo:position + hi]
+            position += length
+        for index in range(first, first + len(group)):
+            old = cache / f"{index}.npy"
+            old.unlink(missing_ok=True)
+            old.with_suffix(".sha256").unlink(missing_ok=True)
         if device.type == "mps":
             torch.mps.empty_cache()
     output.flush()
@@ -1223,9 +1249,9 @@ def write_puffin(sequences, rows, model, probe, assembly, output_path):
 
 # Model loading for the current species run
 def load_run_models(run, assembly, device):
-    if run["algorithm"] == "fusion":
+    if "dnabert" in run:
         models = load_fusion(run, assembly, device)
-    elif run["algorithm"] == "occurrence":
+    elif "cnn" in run:
         checkpoint = PROJECT_DIR / "data/checkpoints" / run["cnn"]
         verify_checkpoint(checkpoint)
         models = {"cnn": load_checkpoint(checkpoint, device)}
@@ -1235,28 +1261,6 @@ def load_run_models(run, assembly, device):
         model, indices = load_borzoi(PROJECT_DIR / "data/pretrained/borzoi")
         models["borzoi"] = model.to(device), indices
     return models
-
-# Optional profile CNN training for an occurrence run without a pinned checkpoint
-def run_local_occurrence(sequences, rows, participants, run, assembly, output_path, device):
-    run_tag = calculate_run_tag(run)
-    checkpoint = PROJECT_DIR / "data" / "checkpoints" / f"{run_tag}.pt"
-    model = load_checkpoint(checkpoint, device)
-    if model is None:
-        print(f"Training local {run_tag} on {device}...", flush=True)
-        train_checkpoint(checkpoint, sequences, participants, device, species=run["species"].title())
-        model = load_checkpoint(checkpoint, device)
-    else:
-        print(f"Loaded {run_tag} on {device} without retraining.", flush=True)
-    return write_puffin(sequences, rows, model, None, assembly, output_path)
-
-# Optional Puffin probe path
-def run_puffin_probe(sequences, rows, participants, run, assembly, output_path):
-    print(f"Loading Puffin checkpoint for {assembly}...", flush=True)
-    model = load_puffin(PROJECT_DIR / "data" / "pretrained")
-    print(f"Loaded Puffin checkpoint for {assembly}.", flush=True)
-    probe = fit_probe(sequences, participants, model, assembly) if run["algorithm"] == "probe" else None
-    print(f"Writing {assembly} predictions...", flush=True)
-    return write_puffin(sequences, rows, model, probe, assembly, output_path)
 
 # Shared context baseline
 def run_context_baseline(sequences, participants, assembly, output_path):
@@ -1276,27 +1280,17 @@ def run_model(dataset, output_path, ignore_script_hash=False):
     print(f"Loading {assembly} genome...", flush=True)
     sequences = load_fasta(dataset / "genome" / "genome.fa.gz")
     print(f"Loaded {assembly} genome: {len(sequences):,} sequences.", flush=True)
-    if run and run["algorithm"] == "context":
-        train = {c for c, a, b, s in read_bed_rows(participants / "template.train.bed.gz")}
-        test = {c for c, a, b, s in read_bed_rows(participants / "template.test.bed.gz")}
-        if train & test:
-            raise ValueError("training and test contigs overlap")
-    if run and run["algorithm"] != "context":
+    if run:
         rows = list(read_bed_rows(participants / "template.test.bed.gz"))
         train = {c for c, a, b, s in read_bed_rows(participants / "template.train.bed.gz")}
         if train & {c for c, a, b, s in rows}:
             raise ValueError("training and test contigs overlap")
-        if run["algorithm"] in ("fusion", "cage") or "cnn" in run:
-            device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
-            prepare_checkpoints(run, assembly, sequences, participants, device)
-            models = load_run_models(run, assembly, device)
-            if ignore_script_hash:
-                return write_fusion(sequences, rows, models, run, output_path, True)
-            return write_fusion(sequences, rows, models, run, output_path)
-        if run["algorithm"] == "occurrence":
-            device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
-            return run_local_occurrence(sequences, rows, participants, run, assembly, output_path, device)
-        return run_puffin_probe(sequences, rows, participants, run, assembly, output_path)
+        device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
+        prepare_checkpoints(run, assembly, sequences, participants, device)
+        models = load_run_models(run, assembly, device)
+        if ignore_script_hash:
+            return write_fusion(sequences, rows, models, run, output_path, True)
+        return write_fusion(sequences, rows, models, run, output_path)
     return run_context_baseline(sequences, participants, assembly, output_path)
 
 def get_dataset(data_root, assembly):
@@ -1307,7 +1301,7 @@ def get_dataset(data_root, assembly):
 
 def build_predictions(data_root, assemblies=ASSEMBLIES, ignore_script_hash=False):
     for assembly in assemblies:
-        run_tag = calculate_run_tag(PROFILE_RUNS[assembly]) if assembly in PROFILE_RUNS else "context-v1"
+        run_tag = calculate_run_tag(PROFILE_RUNS[assembly]) if assembly in PROFILE_RUNS else f"{assembly}-v1"
         output_path = data_root / "predictions" / f"{run_tag}.{assembly}.predictions.npy"
         dataset = get_dataset(data_root, assembly)
         line_count = run_model(dataset, output_path, True) if ignore_script_hash else run_model(dataset, output_path)
