@@ -13,24 +13,28 @@ MAX_RELATIVE_ERROR_PPM = 20
 ERROR_STEPS = (50, 75)
 CHUNK = 1_000_000
 WORKERS = min(8, os.cpu_count() or 1)
+SCORE_SCALE = 100_000  # Prediction arrays use five decimal places as integer scores.
+TEXT_WIDTH = 8  # Longest fixed-width line is "0.00000\n".
+ROUNDING_STEPS = (1000, 500, 200, 100, 50, 20, 10, 5, 2)  # Try coarser gzip-friendly values first.
 
 def compact_prediction(value, max_relative_error_ppm=MAX_RELATIVE_ERROR_PPM):
-    for step in (1000, 500, 200, 100, 50, 20, 10, 5, 2):
+    ppm_scale = 1_000_000
+    for step in ROUNDING_STEPS:
         rounded = round(value / step) * step
-        if value and 0 <= rounded <= 100_000 and abs(rounded - value) * 1_000_000 <= max_relative_error_ppm * value:
+        if value and 0 <= rounded <= SCORE_SCALE and abs(rounded - value) * ppm_scale <= max_relative_error_ppm * value:
             value = rounded
             break
-    return (f"{value / 100_000:.5f}".rstrip("0").rstrip(".") + "\n").encode("ascii")
+    return (f"{value / SCORE_SCALE:.5f}".rstrip("0").rstrip(".") + "\n").encode("ascii")
 
-_COMPACT_VALUES = tuple(compact_prediction(value) for value in range(100_001))
+_COMPACT_VALUES = tuple(compact_prediction(value) for value in range(SCORE_SCALE + 1))
 _COMPACT_LENGTHS = np.fromiter(map(len, _COMPACT_VALUES), dtype=np.uint8)
 _COMPACT_BYTES = np.frombuffer(
-    b"".join(value.ljust(8, b"\0") for value in _COMPACT_VALUES), dtype=np.uint8
-).reshape(-1, 8)
+    b"".join(value.ljust(TEXT_WIDTH, b"\0") for value in _COMPACT_VALUES), dtype=np.uint8
+).reshape(-1, TEXT_WIDTH)
 
 def compact_predictions(values, lengths=_COMPACT_LENGTHS, encoded=_COMPACT_BYTES):
     sizes = lengths[values]
-    return encoded[values][np.arange(8) < sizes[:, None]].tobytes()
+    return encoded[values][np.arange(TEXT_WIDTH) < sizes[:, None]].tobytes()
 
 def write_submission(predictions_path, output_path, description="Compressing submission", position=None, exact=False,
                      max_relative_error_ppm=MAX_RELATIVE_ERROR_PPM, compression_level=9, workers=WORKERS):
@@ -38,19 +42,22 @@ def write_submission(predictions_path, output_path, description="Compressing sub
     if predictions.ndim != 1 or not np.issubdtype(predictions.dtype, np.integer):
         raise ValueError(f"expected a one-dimensional integer prediction array: {predictions_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    formatted = np.asarray([f"{value / 100000:.5f}\n".encode() for value in range(100001)], dtype="S8") if exact else None
+    formatted = np.asarray([f"{value / SCORE_SCALE:.5f}\n".encode() for value in range(SCORE_SCALE + 1)],
+                           dtype=f"S{TEXT_WIDTH}") if exact else None
     if not exact and max_relative_error_ppm != MAX_RELATIVE_ERROR_PPM:
-        compact = tuple(compact_prediction(value, max_relative_error_ppm) for value in range(100_001))
+        compact = tuple(compact_prediction(value, max_relative_error_ppm) for value in range(SCORE_SCALE + 1))
         lengths = np.fromiter(map(len, compact), dtype=np.uint8)
-        encoded = np.frombuffer(b"".join(value.ljust(8, b"\0") for value in compact), dtype=np.uint8).reshape(-1, 8)
+        encoded = np.frombuffer(b"".join(value.ljust(TEXT_WIDTH, b"\0") for value in compact),
+                                dtype=np.uint8).reshape(-1, TEXT_WIDTH)
     else:
         lengths, encoded = _COMPACT_LENGTHS, _COMPACT_BYTES
     def compress_chunk(start):
         values = np.asarray(predictions[start:start + CHUNK])
-        if np.any(values < 0) or np.any(values > 100_000):
-            raise ValueError(f"prediction outside [0, 100000]: {predictions_path}")
+        if np.any(values < 0) or np.any(values > SCORE_SCALE):
+            raise ValueError(f"prediction outside [0, {SCORE_SCALE}]: {predictions_path}")
         data = formatted[values].tobytes() if exact else compact_predictions(values, lengths, encoded)
-        compressor = zlib.compressobj(level=compression_level, wbits=31, memLevel=9)
+        gzip_wbits = 31  # Request a gzip wrapper around each compressed chunk.
+        compressor = zlib.compressobj(level=compression_level, wbits=gzip_wbits, memLevel=9)
         return compressor.compress(data) + compressor.flush()
     with output_path.open("wb") as raw, ThreadPoolExecutor(max_workers=workers) as executor:
         with tqdm(total=len(predictions), desc=description, unit="positions", ascii=True,
@@ -64,7 +71,7 @@ def write_submission(predictions_path, output_path, description="Compressing sub
 
 def build_species_submission(data_root, assembly, position=None, workers=WORKERS):
     run = PROFILE_RUNS[assembly]
-    run_tag = calculate_run_tag(data_root, run)
+    run_tag = calculate_run_tag(run)
     species = run["species"].title()
     predictions_path = data_root / "predictions" / f"{run_tag}.{assembly}.predictions.npy"
     if not predictions_path.is_file():

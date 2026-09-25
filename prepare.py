@@ -26,6 +26,9 @@ REQUIRED_DATASET_FILES = (
     Path("for_participants/template.train.bed.gz"),
     Path("for_participants/template.test.bed.gz"),
 )
+DOWNLOAD_CHUNK_BYTES = 1024 * 1024  # Stream large archives in 1 MiB pieces.
+REQUEST_TIMEOUT = (10, 60)  # Fail stalled connections while allowing slow archive reads.
+BORZOI_CAGE_TRACKS_PER_STRAND = 638  # Pin the assay layout expected by inference.
 
 def verify_file(path, source):
     _, size, expected_md5 = source
@@ -33,7 +36,7 @@ def verify_file(path, source):
         return False
     digest = hashlib.md5()
     with path.open("rb") as input_file:
-        for chunk in iter(lambda: input_file.read(1024 * 1024), b""):
+        for chunk in iter(lambda: input_file.read(DOWNLOAD_CHUNK_BYTES), b""):
             digest.update(chunk)
     return digest.hexdigest() == expected_md5
 
@@ -48,7 +51,7 @@ def download_file(source, destination, session):
     offset = partial.stat().st_size if partial.exists() else 0
     headers = {"Range": f"bytes={offset}-"} if offset else {}
     url = f"{BASE_URL}/{name}/content"
-    with session.get(url, headers=headers, stream=True, timeout=(10, 60)) as response:
+    with session.get(url, headers=headers, stream=True, timeout=REQUEST_TIMEOUT) as response:
         response.raise_for_status()
         if response.status_code == 206:
             content_range = response.headers.get("Content-Range", "")
@@ -61,7 +64,7 @@ def download_file(source, destination, session):
         else:
             raise RuntimeError(f"unexpected HTTP status for {name}: {response.status_code}")
         with partial.open(mode) as output_file:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
+            for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
                 if chunk:
                     output_file.write(chunk)
             output_file.flush()
@@ -79,10 +82,10 @@ def download_model(url, destination, checksum, session):
     partial = destination.with_suffix(destination.suffix + ".partial")
     digest = hashlib.sha256()
     print(f"Downloading {destination.name}...", flush=True)
-    with session.get(url, stream=True, timeout=(10, 60)) as response:
+    with session.get(url, stream=True, timeout=REQUEST_TIMEOUT) as response:
         response.raise_for_status()
         with partial.open("wb") as stream:
-            for chunk in response.iter_content(chunk_size=1024 * 1024):
+            for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
                 stream.write(chunk)
                 digest.update(chunk)
             stream.flush()
@@ -101,7 +104,8 @@ def verify_borzoi_targets():
             raise ValueError(f"Borzoi targets checksum mismatch: {path}")
     with path.open() as stream:
         tracks = [row for row in csv.DictReader(stream, delimiter="\t") if row["description"].startswith("CAGE:")]
-    if tuple(sum(row["identifier"].endswith(strand) for row in tracks) for strand in ("+", "-")) != (638, 638):
+    expected_tracks = (BORZOI_CAGE_TRACKS_PER_STRAND,) * 2
+    if tuple(sum(row["identifier"].endswith(strand) for row in tracks) for strand in ("+", "-")) != expected_tracks:
         raise ValueError("expected 638 paired Borzoi CAGE tracks")
 
 def prepare_models(data_root, session):

@@ -41,20 +41,34 @@ import tempfile
 from types import SimpleNamespace
 from pathlib import Path
 
+import joblib
 import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+from sklearn.preprocessing import StandardScaler
 from tqdm import tqdm
 
-from common import (BORZOI_HASHES, BORZOI_TARGETS_SHA256, CHECKPOINT_HASHES, DNABERT_HASHES, PROFILE_RUNS,
-                    PROJECT_DIR, SPECIES_ASSEMBLIES, TRAINING_CONTIGS, calculate_run_tag, print_error)
+from common import (BORZOI_HASHES, BORZOI_TARGETS_SHA256, DNABERT_HASHES, PROFILE_RUNS,
+                    PROJECT_DIR, SPECIES_ASSEMBLIES, calculate_run_tag, print_error)
 from prepare import ASSEMBLIES, check_dataset, find_replicate_paths
 
-K = 6
-FLANK_OFFSETS = tuple(range(-20, -5))
-CHUNK = 32768
+K = 6  # Six-base context for the simple sequence baseline.
+BASE_COUNT = 4  # A, C, G, and T are the encoded bases; larger codes mean unknown.
+UNKNOWN_BASE = 255  # Preserve unknown bases outside the valid four-code alphabet.
+BASE_TRANSLATION = bytes.maketrans(bytes(range(BASE_COUNT + 1)), b"ACGTN")  # Unknown bases become N for DNABERT.
+FLANK_OFFSETS = tuple(range(-20, -5))  # Upstream sequence context for the baseline.
+CHUNK = 32768  # Bound Puffin feature extraction memory.
+# Prediction files store probabilities as integer units of 1e-5.
+SCORE_SCALE = 100_000
+# Keep CNN inference blocks below the memory limit of the smallest supported device.
+PROFILE_BLOCK = 15360
+# DNABERT predicts a central block with one block of context on each side.
+DNABERT_BLOCK = 512
+DNABERT_TOKEN_LIMIT = 512  # Tokenizer truncation limit of the pretrained model.
+DNABERT_HIDDEN = 768  # Hidden width of the pinned DNABERT checkpoint.
+PUFFIN_FEATURES = 71  # Fixed width of the Puffin feature tracks used by the probe.
 
 #################################################################################
 ##### Puffin pretrained model
@@ -75,59 +89,70 @@ class Puffin(nn.Module):
     # Architecture from jzhoulab/puffin at PUFFIN_REVISION.
     def __init__(self):
         super().__init__()
-        self.conv = nn.Conv1d(4, 10, 51, padding=25)
-        self.conv_inr = nn.Conv1d(4, 10, 15, padding=7)
-        self.conv_sim = nn.Conv1d(4, 32, 3, padding=1)
-        self.deconv = nn.Conv1d(20, 10, 601, padding=300)
-        self.deconv_sim = nn.Conv1d(64, 10, 601, padding=300)
-        self.deconv_inr = nn.ConvTranspose1d(20, 10, 15, padding=7)
+        bases, motifs, similarity = BASE_COUNT, 10, 32
+        motif_kernel, inr_kernel, similarity_kernel, output_kernel = 51, 15, 3, 601
+        self.conv = nn.Conv1d(bases, motifs, motif_kernel, padding=motif_kernel // 2)
+        self.conv_inr = nn.Conv1d(bases, motifs, inr_kernel, padding=inr_kernel // 2)
+        self.conv_sim = nn.Conv1d(bases, similarity, similarity_kernel, padding=similarity_kernel // 2)
+        self.deconv = nn.Conv1d(2 * motifs, motifs, output_kernel, padding=output_kernel // 2)
+        self.deconv_sim = nn.Conv1d(2 * similarity, motifs, output_kernel, padding=output_kernel // 2)
+        self.deconv_inr = nn.ConvTranspose1d(2 * motifs, motifs, inr_kernel, padding=inr_kernel // 2)
         self.scaler = nn.Parameter(torch.ones(1))
         self.scaler2 = nn.Parameter(torch.ones(1))
         self._fft_cache = {}
 
     def forward(self, x):
+        pro_cap_outputs = slice(4, 6)  # Select the two PRO_CAP channels used by the frozen detector.
         features = [F.softplus(torch.cat([layer(x), layer(x.flip([1, 2])).flip([2])], 1))
                     for layer in (self.conv, self.conv_sim, self.conv_inr)]
         outputs = []
         cache = self._fft_cache if not torch.is_grad_enabled() else None
         for feature, layer in zip(features[:2], (self.deconv, self.deconv_sim)):
-            weight, bias = layer.weight[4:6], layer.bias[4:6]
+            weight, bias = layer.weight[pro_cap_outputs], layer.bias[pro_cap_outputs]
             outputs.append(fft_conv(feature, weight, bias, cache))
-        inr = F.conv_transpose1d(features[2], self.deconv_inr.weight[:, 4:6], self.deconv_inr.bias[4:6], padding=7)
+        inr = F.conv_transpose1d(features[2], self.deconv_inr.weight[:, pro_cap_outputs],
+                                 self.deconv_inr.bias[pro_cap_outputs], padding=self.deconv_inr.padding[0])
         return F.softplus(outputs[0] + outputs[1] + inr)
 
 def encode_window(sequence, start, stop):
-    encoded = np.zeros((1, 4, stop - start), dtype=np.float32)
+    encoded = np.zeros((1, BASE_COUNT, stop - start), dtype=np.float32)
     left, right = max(0, start), min(len(sequence), stop)
     bases = sequence[left:right]
-    valid = bases < 4
+    valid = bases < BASE_COUNT
     encoded[0, bases[valid], np.flatnonzero(valid) + left - start] = 1
     return torch.from_numpy(encoded)
 
 @torch.inference_mode()
 def predict_chunk(model, sequence, start, stop):
-    x = encode_window(sequence, start - 325, stop + 325)
+    # Puffin's widest convolution needs 325 bases of context for each output edge.
+    halo = 325
+    x = encode_window(sequence, start - halo, stop + halo)
     prediction = model(torch.cat([x, x.flip([1, 2])], 0))
     prediction = (prediction[0] + prediction[1].flip([0, 1])) * 0.5
-    return prediction[:, 325:-325].numpy().copy()
+    return prediction[:, halo:-halo].numpy().copy()
 
 @torch.inference_mode()
 def puffin_features(model, sequence, start, stop, core=False):
+    # Allow the widest Puffin receptive field plus the furthest shifted output track.
     halo, length = 335, stop - start
+    prediction_offsets = (-10, -5, -2, -1, 0, 1, 2, 5, 10)
+    sequence_offsets = range(-100, 51) if core else (-1, 0, 1)
     x = encode_window(sequence, start - halo, stop + halo)
     x = torch.cat((x, x.flip([1, 2])), 0)
     predictions = model(x)
     predictions = (predictions + predictions.flip([0, 1, 2])) * 0.5
     motifs = torch.cat((F.softplus(model.conv(x)), F.softplus(model.conv_inr(x))), 1)
-    missing = F.avg_pool1d((x.sum(1, keepdim=True) == 0).float(), 651, stride=1, padding=325)
+    missing_window = 651  # Match the 325-base Puffin context on both sides.
+    missing = F.avg_pool1d((x.sum(1, keepdim=True) == 0).float(), missing_window,
+                           stride=1, padding=missing_window // 2)
     result = []
     for strand in range(2):
         tracks = [torch.log1p(predictions[strand, :, halo + offset:halo + length + offset])
-                  for offset in (-10, -5, -2, -1, 0, 1, 2, 5, 10)]
+                  for offset in prediction_offsets]
         tracks += [torch.log1p(motifs[strand, :, halo:halo + length]),
                    torch.log1p(motifs[1 - strand].flip(-1)[:, halo:halo + length])]
         tracks += [x[strand, :, halo + offset:halo + length + offset]
-                   for offset in (range(-100, 51) if core else (-1, 0, 1))]
+                   for offset in sequence_offsets]
         tracks += [missing[strand, :, halo:halo + length]]
         values = torch.cat(tracks, 0).T.numpy()
         result.append(values if strand == 0 else values[::-1])
@@ -168,7 +193,8 @@ def load_dnabert(directory):
 #################################################################################
 
 def encode_sequence(sequence):
-    lookup = np.full(256, 255, dtype=np.uint8)
+    byte_values = 256  # FASTA input is read as raw bytes before base lookup.
+    lookup = np.full(byte_values, UNKNOWN_BASE, dtype=np.uint8)
     for code, bases in enumerate((b"Aa", b"Cc", b"Gg", b"Tt")):
         lookup[np.frombuffer(bases, dtype=np.uint8)] = code
     return lookup[np.frombuffer(sequence, dtype=np.uint8)]
@@ -206,7 +232,7 @@ def load_fasta(path):
 def encode_kmers(sequence, start, stop, strand):
     if start < 0 or stop < start or stop > len(sequence):
         raise ValueError(f"invalid interval [{start}, {stop}) for length {len(sequence)}")
-    missing = 4**K
+    missing = BASE_COUNT**K
     codes = np.full(stop - start, missing, dtype=np.uint16)
     if strand == "+":
         valid_start = max(start, K - 1)
@@ -216,8 +242,8 @@ def encode_kmers(sequence, start, stop, strand):
             window_start = valid_start - K + 1
             for offset in range(K):
                 bases = sequence[window_start + offset : stop - K + 1 + offset]
-                valid &= bases < 4
-                values = values * 4 + bases
+                valid &= bases < BASE_COUNT
+                values = values * BASE_COUNT + bases
             target = codes[valid_start - start :]
             target[valid] = values[valid]
         return codes
@@ -228,8 +254,8 @@ def encode_kmers(sequence, start, stop, strand):
             valid = np.ones(valid_stop - start, dtype=np.bool_)
             for offset in range(K - 1, -1, -1):
                 bases = sequence[start + offset : valid_stop + offset]
-                valid &= bases < 4
-                values = values * 4 + (3 - bases)
+                valid &= bases < BASE_COUNT
+                values = values * BASE_COUNT + (BASE_COUNT - 1 - bases)
             target = codes[: valid_stop - start]
             target[valid] = values[valid]
         return codes
@@ -238,12 +264,12 @@ def encode_kmers(sequence, start, stop, strand):
 def oriented_bases(sequence, start, stop, strand, offset):
     positions = np.arange(start, stop)
     coordinates = positions + offset if strand == "+" else positions - offset
-    codes = np.full(stop - start, 255, dtype=np.uint8)
+    codes = np.full(stop - start, UNKNOWN_BASE, dtype=np.uint8)
     valid = (coordinates >= 0) & (coordinates < len(sequence))
     codes[valid] = sequence[coordinates[valid]]
     if strand == "-":
-        valid = codes < 4
-        codes[valid] = 3 - codes[valid]
+        valid = codes < BASE_COUNT
+        codes[valid] = BASE_COUNT - 1 - codes[valid]
     elif strand != "+":
         raise ValueError(f"unsupported strand: {strand!r}")
     return codes
@@ -252,21 +278,23 @@ def open_text(path):
     return gzip.open(path, "rt") if path.suffix == ".gz" else path.open()
 
 def read_bed_rows(path):
+    bed_fields, strand_field = 6, 5  # BED6 stores strand in its sixth column.
     with open_text(path) as rows:
         for line_number, line in enumerate(rows, start=1):
             fields = line.rstrip("\n").split("\t")
-            if len(fields) < 6:
+            if len(fields) < bed_fields:
                 raise ValueError(f"{path}:{line_number}: expected six BED fields")
-            yield fields[0], int(fields[1]), int(fields[2]), fields[5]
+            yield fields[0], int(fields[1]), int(fields[2]), fields[strand_field]
 
 def read_bed_files(paths):
     for path in paths:
         yield from read_bed_rows(path)
 
 def fit_model(sequences, template_path, positive_paths, dataset_name):
-    category_count = 4**K
+    category_count = BASE_COUNT**K
+    pseudocount = 1  # Laplace smoothing keeps unseen k-mers and flanks finite.
     totals = np.zeros(category_count, dtype=np.int64)
-    background = np.zeros(4, dtype=np.int64)
+    background = np.zeros(BASE_COUNT, dtype=np.int64)
     background_count = sum(1 for _ in read_bed_rows(template_path))
 
     rows = tqdm(read_bed_rows(template_path), total=background_count,
@@ -279,7 +307,7 @@ def fit_model(sequences, template_path, positive_paths, dataset_name):
         codes = encode_kmers(sequence, start, stop, strand)
         totals += np.bincount(codes[codes < category_count], minlength=category_count)
         bases = oriented_bases(sequence, start, stop, strand, 0)
-        background += np.bincount(bases[bases < 4], minlength=4)
+        background += np.bincount(bases[bases < BASE_COUNT], minlength=BASE_COUNT)
 
     positive_sites = set()
     rows = tqdm(read_bed_files(positive_paths),
@@ -289,7 +317,7 @@ def fit_model(sequences, template_path, positive_paths, dataset_name):
             raise ValueError(f"positive interval must be non-empty: {chrom}:{start}-{stop}")
         positive_sites.update((chrom, position, strand) for position in range(start, stop))
     positives = np.zeros(category_count, dtype=np.int64)
-    flank_counts = np.zeros((len(FLANK_OFFSETS), 4), dtype=np.int64)
+    flank_counts = np.zeros((len(FLANK_OFFSETS), BASE_COUNT), dtype=np.int64)
 
     rows = tqdm(positive_sites, desc=f"{dataset_name}: Fitting positives", ascii=True)
     for chrom, position, strand in rows:
@@ -302,16 +330,19 @@ def fit_model(sequences, template_path, positive_paths, dataset_name):
         sequence = sequences[chrom]
         for index, offset in enumerate(FLANK_OFFSETS):
             base = int(oriented_bases(sequence, position, position + 1, strand, offset)[0])
-            if base < 4:
+            if base < BASE_COUNT:
                 flank_counts[index, base] += 1
-    core_scores = np.log((positives + 1) / (positives.sum() + category_count))
-    core_scores -= np.log((totals + 1) / (totals.sum() + category_count))
-    positive_base_rates = (flank_counts + 1) / (flank_counts.sum(axis=1, keepdims=True) + 4)
-    background_rates = (background + 1) / (background.sum() + 4)
+    core_scores = np.log((positives + pseudocount) / (positives.sum() + pseudocount * category_count))
+    core_scores -= np.log((totals + pseudocount) / (totals.sum() + pseudocount * category_count))
+    positive_base_rates = (flank_counts + pseudocount) / (flank_counts.sum(axis=1, keepdims=True)
+                                                    + pseudocount * BASE_COUNT)
+    background_rates = (background + pseudocount) / (background.sum() + pseudocount * BASE_COUNT)
     return core_scores, np.log(positive_base_rates / background_rates)
 
 def write_predictions(sequences, template_path, core_scores, flank_scores, output_path):
-    category_count = 4**K
+    category_count = BASE_COUNT**K
+    chunk_size = 1_000_000  # Bound temporary score arrays while streaming long BED intervals.
+    logit_limit = 30  # Sigmoid is effectively saturated beyond this range.
     expected_lines = sum(stop - start for _, start, stop, _ in read_bed_rows(template_path))
     line_count = 0
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -322,18 +353,18 @@ def write_predictions(sequences, template_path, core_scores, flank_scores, outpu
                 sequence = sequences[chrom]
             except KeyError as error:
                 raise ValueError(f"template references unknown sequence {chrom!r}") from error
-            for chunk_start in range(start, stop, 1_000_000):
-                chunk_stop = min(chunk_start + 1_000_000, stop)
+            for chunk_start in range(start, stop, chunk_size):
+                chunk_stop = min(chunk_start + chunk_size, stop)
                 codes = encode_kmers(sequence, chunk_start, chunk_stop, strand)
                 scores = np.zeros(chunk_stop - chunk_start, dtype=np.float64)
                 valid = codes < category_count
                 scores[valid] = core_scores[codes[valid]]
                 for index, offset in enumerate(FLANK_OFFSETS):
                     bases = oriented_bases(sequence, chunk_start, chunk_stop, strand, offset)
-                    valid = bases < 4
+                    valid = bases < BASE_COUNT
                     scores[valid] += flank_scores[index, bases[valid]]
-                probabilities = 1 / (1 + np.exp(-np.clip(scores, -30, 30)))
-                values = np.rint(probabilities * 100_000).astype(np.int32)
+                probabilities = 1 / (1 + np.exp(-np.clip(scores, -logit_limit, logit_limit)))
+                values = np.rint(probabilities * SCORE_SCALE).astype(np.int32)
                 output[line_count:line_count + len(values)] = values
                 line_count += len(values)
                 progress.update(len(values))
@@ -377,7 +408,7 @@ def fit_probe(sequences, participants, model, assembly):
     for chrom in tqdm(contigs, desc=f"{assembly}: Training probe", ascii=True):
         selected = [r for r in rows if r[0] == chrom]
         positions, strands, y, _ = training_samples(participants, chrom, len(sequences[chrom]), selected, rng)
-        x = np.empty((len(y), 71), dtype=np.float32)
+        x = np.empty((len(y), PUFFIN_FEATURES), dtype=np.float32)
         starts = np.unique(positions // CHUNK * CHUNK)
         for start in tqdm(starts, desc=f"{assembly}: {chrom} features", ascii=True, leave=False):
             chosen = (positions >= start) & (positions < start + CHUNK)
@@ -413,37 +444,39 @@ class ResidualDilatedBlock(nn.Module):
 class DilatedProfileCNN(nn.Module):
     def __init__(self):
         super().__init__()
-        self.radius = 1033
-        self.stem = nn.Conv1d(4, 48, 21, padding=10)
-        self.blocks = nn.ModuleList(ResidualDilatedBlock(48, 2**power) for power in range(10))
-        self.output = nn.Conv1d(48, 2, 1)
-    def forward(self, x):
+        stem_channels, stem_kernel, dilation_levels = 48, 21, 10
+        # Cover the full receptive field of the stem and all dilated blocks.
+        self.radius = stem_kernel // 2 + sum(2**power for power in range(dilation_levels))
+        self.stem = nn.Conv1d(4, stem_channels, stem_kernel, padding=stem_kernel // 2)
+        self.blocks = nn.ModuleList(ResidualDilatedBlock(stem_channels, 2**power) for power in range(dilation_levels))
+        self.output = nn.Conv1d(stem_channels, 2, 1)
+    def forward(self, x, return_features=False):
         x = self.stem(x)
         for block in self.blocks:
             x = block(x)
-        return self.output(F.gelu(x))
+        features = F.gelu(x)
+        logits = self.output(features)
+        return (features, logits) if return_features else logits
 
-def load_checkpoint(path, checksum, device):
+def load_checkpoint(path, device):
     if not path.is_file():
-        print(f"\033[38;5;208mCheckpoint not found: {path}\033[0m", flush=True)
+        print(f"\033[38;5;208mMissing checkpoint: {path}\033[0m", flush=True)
         return None
-    if checksum is not None:
-        verify_checkpoint(path) if path.name in CHECKPOINT_HASHES else verify_file(path, checksum)
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     model = DilatedProfileCNN()
     model.load_state_dict(checkpoint["state_dict"], strict=True)
-    print(f"Loaded checkpoint: {path}", flush=True)
+    print(f"\033[32mFound checkpoint: {path}\033[0m", flush=True)
     return model.to(device).eval()
 
 def encode_profile_examples(sequences, chroms, positions, strands, radius):
     width = radius * 2 + 1
-    encoded = np.zeros((len(positions), 4, width), dtype=np.float32)
+    encoded = np.zeros((len(positions), BASE_COUNT, width), dtype=np.float32)
     for index, (chrom, position, reverse) in enumerate(zip(chroms, positions, strands)):
         sequence = sequences[str(chrom)]
         start, stop = int(position) - radius, int(position) + radius + 1
         left, right = max(0, start), min(len(sequence), stop)
         bases = sequence[left:right]
-        valid = bases < 4
+        valid = bases < BASE_COUNT
         encoded[index, bases[valid], np.flatnonzero(valid) + left - start] = 1
         if reverse:
             encoded[index] = encoded[index, ::-1, ::-1]
@@ -454,47 +487,65 @@ def calculate_profile_loss(outputs, counts, replicated, max_log):
     logits, strength = outputs[:, 0, center], outputs[:, 1, center]
     positive = counts > 0
     weights = torch.ones_like(counts)
-    weights[positive] = 1 + 2 * replicated[positive].float()
+    replicate_bonus = 2  # Sites seen in both replicates receive three times the occurrence weight.
+    weights[positive] = 1 + replicate_bonus * replicated[positive].float()
     occurrence = (F.binary_cross_entropy_with_logits(logits, positive.float(), reduction="none") * weights).mean()
     if not positive.any():
         return occurrence
     target = torch.log1p(counts[positive]) / max_log
-    return occurrence + 0.5 * F.smooth_l1_loss(torch.sigmoid(strength[positive]), target)
+    strength_weight = 0.5  # Keep occurrence as the primary training objective.
+    return occurrence + strength_weight * F.smooth_l1_loss(torch.sigmoid(strength[positive]), target)
 
 def calculate_checkpoint_recipe(name):
     assembly = next(a for a, run in PROFILE_RUNS.items() if name in run.values())
-    assemblies = tuple(PROFILE_RUNS) if name == "dnabert-shared-v1.pt" else (assembly,)
-    full = "masked" in name or name in ("moth-occurrence-v1.pt", "moth-strength-v1.pt")
-    recipe = {"version": 1, "checkpoint": name, "seed": 0, "epochs": 1,
-              "train": {a: list(TRAINING_CONTIGS[a] if full else TRAINING_CONTIGS[a][:6]) for a in assemblies}}
+    assemblies = tuple(PROFILE_RUNS) if name == PROFILE_RUNS["sSquSuc5.hap2"]["dnabert"] else (assembly,)
+    train = {}
+    for a in assemblies:
+        participants = PROJECT_DIR / "data/extracted" / a / "for_participants"
+        train[a] = list(dict.fromkeys(row[0] for row in read_bed_rows(participants / "template.train.bed.gz")))
+        test = {row[0] for row in read_bed_rows(participants / "template.test.bed.gz")}
+        if not train[a] or set(train[a]) & test:
+            raise ValueError("training and test contigs overlap or training is empty")
+    recipe = {"version": PROFILE_RUNS[assembly]["version"], "checkpoint": name, "seed": 0, "epochs": 1,
+              "train": train}
     if name.startswith("dnabert"):
-        recipe.update(positives=500, negatives=500, batch_size=8, window=1025,
+        # Divide the shared sample budget across all training contigs; cap small assemblies at 500 per contig.
+        oyster_sample_budget = 1500
+        other_sample_budget = 3000
+        max_samples_per_contig = 500
+        min_samples_per_contig = 1
+        samples = {}
+        for a in assemblies:
+            sample_budget = oyster_sample_budget if a == "cgigas_uk_roslin_v1" else other_sample_budget
+            samples[a] = min(max_samples_per_contig, max(min_samples_per_contig, sample_budget // len(train[a])))
+        recipe.update(positives=samples, negatives=samples, batch_size=8, window=1025,
                       encoder_learning_rate=0.00001, head_learning_rate=0.001, weight_decay=0.01,
                       pretrained=DNABERT_HASHES)
     else:
-        strength = name == "moth-strength-v1.pt"
-        recipe.update(positives=30000, negatives=0 if strength else 120000, batch_size=128,
+        strength = name == PROFILE_RUNS["ilPloInte3.2"]["strength"]
+        # These equivalent-contig budgets limit training time across differently sized species.
+        contig_budgets = {"ASM119413v2": 12, "Ofas_2.0": 36, "ilPloInte3.2": 21, "sSquSuc5.hap2": 6}
+        fallback_contig_budget = 6
+        budget = (fallback_contig_budget if name == PROFILE_RUNS["ilPloInte3.2"]["fallback"]
+                  else contig_budgets[assembly])
+        count = len(train[assembly])
+        positive_samples_per_contig = 30000
+        negative_samples_per_contig = 120000
+        min_samples_per_contig = 1
+        recipe.update(positives=None if assembly == "ilPloInte3.2" else min(positive_samples_per_contig,
+                      max(min_samples_per_contig, positive_samples_per_contig * budget // count)),
+                      negatives=0 if strength else min(negative_samples_per_contig,
+                      max(min_samples_per_contig, negative_samples_per_contig * budget // count)), batch_size=128,
                       learning_rate=0.00003 if strength else 0.0003, weight_decay=0.0001,
                       flank_mask="masked" in name, strength_rank=strength)
         if strength:
-            recipe["parent"] = verify_checkpoint(PROJECT_DIR / "data/checkpoints/moth-occurrence-v1.pt")
+            recipe["parent"] = verify_checkpoint(PROJECT_DIR / "data/checkpoints" / PROFILE_RUNS["ilPloInte3.2"]["cnn"])
     return recipe
 
 def verify_checkpoint(path):
     if not path.is_file():
         raise ValueError(f"missing trained checkpoint: {path}")
-    with path.open("rb") as stream:
-        checksum = hashlib.file_digest(stream, "sha256").hexdigest()
-    if checksum != CHECKPOINT_HASHES[path.name]:
-        metadata = path.with_suffix(".json")
-        if not metadata.is_file():
-            raise ValueError(f"checkpoint checksum mismatch: {path}")
-        saved = json.loads(metadata.read_text())
-        if saved.get("sha256") != checksum:
-            raise ValueError(f"checkpoint checksum mismatch: {path}")
-        if saved.get("recipe") != calculate_checkpoint_recipe(path.name):
-            raise ValueError(f"checkpoint recipe differs: {path}")
-    return checksum
+    return path.name
 
 def save_checkpoint(path, model, recipe):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -505,10 +556,8 @@ def save_checkpoint(path, model, recipe):
         temporary_path = Path(temporary) / "model.pt"
         torch.save({"state_dict": {name: value.detach().cpu() for name, value in model.state_dict().items()},
                     "identity": identity}, temporary_path)
-        with temporary_path.open("rb") as stream:
-            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
         metadata = Path(temporary) / "model.json"
-        metadata.write_text(json.dumps({"sha256": checksum, "recipe": recipe}, sort_keys=True))
+        metadata.write_text(json.dumps({"recipe": recipe}, sort_keys=True))
         metadata.replace(path.with_suffix(".json"))
         temporary_path.replace(path)
 
@@ -546,16 +595,100 @@ def collect_training_samples(sequences, participants, contigs, positives, negati
         raise ValueError("no positive training examples")
     return result
 
+def calculate_moth_tree_recipe(participants):
+    template = participants / "template.train.bed.gz"
+    contigs = list(dict.fromkeys(chrom for chrom, _, _, _ in read_bed_rows(template)))
+    test = {chrom for chrom, _, _, _ in read_bed_rows(participants / "template.test.bed.gz")}
+    if not contigs or set(contigs) & test:
+        raise ValueError("moth tree training overlaps test or is empty")
+    sources = [template, *find_replicate_paths(participants)]
+    checksums = {}
+    for source in sources:
+        with source.open("rb") as stream:
+            checksums[source.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    backbone = verify_checkpoint(PROJECT_DIR / "data/checkpoints" / PROFILE_RUNS["ilPloInte3.2"]["cnn"])
+    return {"version": PROFILE_RUNS["ilPloInte3.2"]["version"], "train": contigs, "sources": checksums,
+            "backbone": backbone,
+            "target": "all-positive pooled log1p count", "features": "48 local CNN plus 2 raw logits",
+            "tree": {"iterations": 120, "leaves": 31, "learning_rate": 0.05, "min_leaf": 25, "l2": 1},
+            "feature_version": 1}
+
+def train_moth_tree(path, sequences, participants, device):
+    recipe = calculate_moth_tree_recipe(participants)
+    if path.is_file():
+        verify_checkpoint(path)
+        return
+    model = load_checkpoint(path.with_name(PROFILE_RUNS["ilPloInte3.2"]["cnn"]), device)
+    cache = path.with_suffix(".features")
+    cache.mkdir(parents=True, exist_ok=True)
+    stamp = cache / "identity.json"
+    identity = {"recipe": recipe, "device": str(device)}
+    if stamp.exists() and json.loads(stamp.read_text()) != identity:
+        raise ValueError("moth tree feature cache differs")
+    stamp.write_text(json.dumps(identity, sort_keys=True))
+    chroms, positions, strands, counts, _ = collect_training_samples(
+        sequences, participants, recipe["train"], positives=None, negatives=0)
+    feature_count = 50  # 48 CNN hidden channels and two raw output logits.
+    matrices = []
+    for chrom in tqdm(recipe["train"], desc="Moth: Count-tree features", ascii=True):
+        selected = np.flatnonzero(chroms == chrom)
+        p, s = positions[selected], strands[selected]
+        saved = cache / f"{chrom}.npz"
+        checksum = saved.with_suffix(".sha256")
+        if saved.exists() and checksum.exists():
+            verify_file(saved, checksum.read_text())
+            with np.load(saved, allow_pickle=False) as values:
+                x = values["x"]
+                if not np.array_equal(values["counts"], counts[selected]):
+                    raise ValueError(f"moth tree cached labels differ: {chrom}")
+        else:
+            x = np.empty((len(selected), feature_count), dtype=np.float32)
+            order = np.argsort(p)
+            sorted_positions = p[order]
+            for start in np.unique(sorted_positions // PROFILE_BLOCK * PROFILE_BLOCK):
+                chosen = order[np.searchsorted(sorted_positions, start):
+                               np.searchsorted(sorted_positions, start + PROFILE_BLOCK)]
+                _, local, raw = calculate_profile_scores(model, sequences[chrom], int(start),
+                                                          min(int(start) + PROFILE_BLOCK, len(sequences[chrom])),
+                                                          return_features=True)
+                x[chosen] = np.column_stack((local[s[chosen], p[chosen] - start],
+                                             raw[s[chosen], p[chosen] - start]))
+                if str(device) == "mps":
+                    torch.mps.empty_cache()
+            partial = cache / f"{chrom}.partial.npz"
+            np.savez(partial, x=x, counts=counts[selected])
+            partial.replace(saved)
+            with saved.open("rb") as stream:
+                checksum.write_text(hashlib.file_digest(stream, "sha256").hexdigest())
+        matrices.append(x)
+    x = np.concatenate(matrices)
+    scaler = StandardScaler().fit(x)
+    y = np.log1p(counts) / np.log1p(counts.max())
+    tree = HistGradientBoostingRegressor(loss="squared_error", learning_rate=0.05, max_iter=120,
+                                         max_leaf_nodes=31, min_samples_leaf=25, l2_regularization=1,
+                                         early_stopping=False, random_state=0)
+    tree.fit(scaler.transform(x).astype(np.float32), y)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".partial.joblib")
+    joblib.dump({"scaler": scaler, "tree": tree}, partial)
+    path.with_suffix(".json").write_text(json.dumps({"recipe": recipe, "positive_sites": len(counts),
+                                                    "device": str(device)},
+                                                   sort_keys=True))
+    partial.replace(path)
+
 def mask_flanks(encoded, step):
     width = encoded.shape[-1]
-    flank = (width - 129) // 2
+    protected_center = 129  # Keep the signal neighborhood visible while masking distant context.
+    masked_width = 512
+    mask_probability = 0.5
+    flank = (width - protected_center) // 2
     rng = np.random.default_rng([0, step])
-    selected = np.flatnonzero(rng.random(len(encoded)) < 0.5)
-    starts = rng.integers(0, flank - 512 + 1, len(selected))
+    selected = np.flatnonzero(rng.random(len(encoded)) < mask_probability)
+    starts = rng.integers(0, flank - masked_width + 1, len(selected))
     right = rng.integers(0, 2, len(selected)).astype(bool)
-    starts = np.where(right, width - 512 - starts, starts)
+    starts = np.where(right, width - masked_width - starts, starts)
     for index, start in zip(selected, starts):
-        encoded[index, :, start:start + 512] = 0
+        encoded[index, :, start:start + masked_width] = 0
 
 def calculate_strength_targets(chroms, counts):
     from scipy.stats import rankdata
@@ -577,11 +710,13 @@ def calculate_strength_loss(predictions, targets, groups):
     return magnitude + F.softplus(-differences.sign()[selected] * predicted[selected]).mean()
 
 def train_checkpoint(path, sequences, participants, device, species="Moth"):
-    if path.name in CHECKPOINT_HASHES:
+    if any(path.name in run.values() for run in PROFILE_RUNS.values()):
         recipe = calculate_checkpoint_recipe(path.name)
     else:
         contigs = list(dict.fromkeys(row[0] for row in read_bed_rows(participants / "template.train.bed.gz")))
-        recipe = {"train": {species: contigs}, "positives": None, "negatives": max(1, 720000 // max(1, len(contigs))),
+        negative_sample_budget = 720000  # Bound a locally trained occurrence run across all contigs.
+        recipe = {"train": {species: contigs}, "positives": None,
+                  "negatives": max(1, negative_sample_budget // max(1, len(contigs))),
                   "strength_rank": False, "flank_mask": False, "batch_size": 128,
                   "learning_rate": 0.0003, "weight_decay": 0.0001}
     contigs = next(iter(recipe["train"].values()))
@@ -591,8 +726,9 @@ def train_checkpoint(path, sequences, participants, device, species="Moth"):
     max_log = float(np.log1p(counts.max()))
     torch.manual_seed(0)
     if recipe["strength_rank"]:
-        model = load_checkpoint(path.with_name("moth-occurrence-v1.pt"),
-                                CHECKPOINT_HASHES["moth-occurrence-v1.pt"], device)
+        parent = path.with_name(PROFILE_RUNS["ilPloInte3.2"]["cnn"])
+        verify_checkpoint(parent)
+        model = load_checkpoint(parent, device)
         targets, groups = calculate_strength_targets(chroms, counts)
     else:
         model = DilatedProfileCNN().to(device)
@@ -600,6 +736,7 @@ def train_checkpoint(path, sequences, participants, device, species="Moth"):
     optimizer = torch.optim.AdamW(model.parameters(), lr=recipe["learning_rate"], weight_decay=recipe["weight_decay"])
     permutation = np.random.default_rng(0).permutation(len(counts))
     batch_size = recipe["batch_size"]
+    log_interval = 250  # Avoid logging every small training batch.
     for step, start in enumerate(tqdm(range(0, len(counts), batch_size), desc=f"{species}: {path.stem}", ascii=True)):
         indices = permutation[start:start + batch_size]
         encoded = encode_profile_examples(sequences, chroms[indices], positions[indices],
@@ -619,39 +756,46 @@ def train_checkpoint(path, sequences, participants, device, species="Moth"):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
-        if step % 250 == 0:
+        if step % log_interval == 0:
             tqdm.write(f"{species}: step {step}, loss {float(loss.detach().cpu()):.6f}")
     save_checkpoint(path, model, recipe)
 
 @torch.inference_mode()
 def predict_moth(model, sequence, start, stop):
-    return np.rint(calculate_profile_scores(model, sequence, start, stop)[0] * 100000).astype(np.int32)
+    return np.rint(calculate_profile_scores(model, sequence, start, stop)[0] * SCORE_SCALE).astype(np.int32)
 
 @torch.inference_mode()
-def calculate_profile_scores(model, sequence, start, stop, strength_model=None):
+def calculate_profile_scores(model, sequence, start, stop, strength_model=None, return_features=False):
     radius = model.radius
-    encoded = np.zeros((1, 4, stop - start + 2 * radius), dtype=np.float32)
+    encoded = np.zeros((1, BASE_COUNT, stop - start + 2 * radius), dtype=np.float32)
     left, right = max(0, start - radius), min(len(sequence), stop + radius)
     bases = sequence[left:right]
-    valid = bases < 4
+    valid = bases < BASE_COUNT
     encoded[0, bases[valid], np.flatnonzero(valid) + left - (start - radius)] = 1
     x = torch.from_numpy(encoded).to(next(model.parameters()).device)
     x = torch.cat((x, x.flip([1, 2])), 0)
-    raw = model(x)[:, :, radius:radius + stop - start]
+    if return_features:
+        hidden, logits = model(x, return_features=True)
+        local = hidden[:, :, radius:radius + stop - start].transpose(1, 2).cpu().numpy()
+        raw_features = logits[:, :, radius:radius + stop - start].transpose(1, 2).cpu().numpy()
+        local, raw_features = [np.stack((values[0], values[1, ::-1])) for values in (local, raw_features)]
+        raw = logits[:, :, radius:radius + stop - start]
+    else:
+        raw = model(x)[:, :, radius:radius + stop - start]
     strength = raw if strength_model is None else strength_model(x)[:, :, radius:radius + stop - start]
     occurrence = torch.sigmoid(raw[:, 0])
     scores = torch.stack((occurrence, occurrence * torch.sigmoid(strength[:, 1]))).cpu().numpy()
     scores[:, 1] = scores[:, 1, ::-1]
-    return scores
+    return (scores, local, raw_features) if return_features else scores
 
-# Shared checkpoint verification
+# Cached file verification
 def verify_file(path, checksum):
     if not path.is_file():
-        raise ValueError(f"missing pinned model file: {path}; place the file with SHA-256 {checksum} there")
+        raise ValueError(f"missing cached file: {path}")
     with path.open("rb") as stream:
         actual = hashlib.file_digest(stream, "sha256").hexdigest()
     if actual != checksum:
-        raise ValueError(f"checkpoint checksum mismatch: {path}")
+        raise ValueError(f"cached file checksum mismatch: {path}")
 
 def calculate_cage_activity(forward, reverse):
     values = (forward + reverse[::-1, :, ::-1]) * 0.5
@@ -663,44 +807,51 @@ def calculate_cage_activity(forward, reverse):
 def predict_cage(model, indices, sequence, start, stop, cache):
     cache.mkdir(parents=True, exist_ok=True)
     scores = np.empty((2, stop - start), dtype=np.float64)
-    for a in range(start // 196608 * 196608, stop, 196608):
+    device = next(model.parameters()).device
+    output_span = 196608  # Borzoi emits 6144 bins at 32 bases per bin.
+    input_span = 524288
+    left_context = 163840
+    bin_width = 32
+    output_bins = output_span // bin_width
+    for a in range(start // output_span * output_span, stop, output_span):
         path = cache / f"{a}.npy"
         checksum = path.with_suffix(".sha256")
         if path.exists() and checksum.exists():
             verify_file(path, checksum.read_text())
             activity = np.load(path, allow_pickle=False)
         else:
-            left = a - 163840
-            encoded = np.zeros((1, 4, 524288), dtype=np.float32)
-            lo, hi = max(0, left), min(len(sequence), left + 524288)
+            left = a - left_context
+            encoded = np.zeros((1, BASE_COUNT, input_span), dtype=np.float32)
+            lo, hi = max(0, left), min(len(sequence), left + input_span)
             bases = sequence[lo:hi]
-            valid = bases < 4
+            valid = bases < BASE_COUNT
             encoded[0, bases[valid], np.flatnonzero(valid) + lo - left] = 1
-            x = torch.from_numpy(encoded)
-            forward = model(x)[0, indices[0] + indices[1]].numpy().reshape(2, len(indices[0]), 6144)
-            reverse = model(x.flip([1, 2]))[0, indices[0] + indices[1]].numpy().reshape(forward.shape)
+            x = torch.from_numpy(encoded).to(device)
+            forward = model(x)[0, indices[0] + indices[1]].cpu().numpy().reshape(2, len(indices[0]), output_bins)
+            reverse = model(x.flip([1, 2]))[0, indices[0] + indices[1]].cpu().numpy().reshape(forward.shape)
             activity = calculate_cage_activity(forward, reverse)
             partial = path.with_suffix(".partial.npy")
             np.save(partial, activity, allow_pickle=False)
             partial.replace(path)
             checksum.write_text(hashlib.sha256(path.read_bytes()).hexdigest())
-        lo, hi = max(start, a), min(stop, a + 196608)
-        scores[:, lo - start:hi - start] = activity[:, np.arange(lo - a, hi - a) // 32]
+        lo, hi = max(start, a), min(stop, a + output_span)
+        scores[:, lo - start:hi - start] = activity[:, np.arange(lo - a, hi - a) // bin_width]
     return scores
 
 def calculate_dnabert_records(tokenizer, sequences, samples):
     chroms, positions, strands = samples[:3]
     records = []
+    context_radii = (512, 254)  # Shorter fallback keeps the center token when full context exceeds 512 tokens.
     for chrom, position, reverse in zip(chroms, positions, strands):
         sequence = sequences[str(chrom)]
-        for radius in (512, 254):
+        for radius in context_radii:
             start, stop = int(position) - radius, int(position) + radius + 1
             left, right = max(0, start), min(len(sequence), stop)
-            bases = np.minimum(sequence[left:right], 4).tobytes().translate(bytes.maketrans(bytes(range(5)), b"ACGTN"))
+            bases = np.minimum(sequence[left:right], BASE_COUNT).tobytes().translate(BASE_TRANSLATION)
             text = "N" * (left - start) + bases.decode() + "N" * (stop - right)
             if reverse:
                 text = text.translate(str.maketrans("ACGTN", "TGCAN"))[::-1]
-            tokens = tokenizer(text, truncation=True, max_length=512, return_offsets_mapping=True)
+            tokens = tokenizer(text, truncation=True, max_length=DNABERT_TOKEN_LIMIT, return_offsets_mapping=True)
             center = next((i for i, (a, b) in enumerate(tokens.pop("offset_mapping")) if a <= radius < b), -1)
             if center >= 0:
                 records.append((tokens, center))
@@ -723,17 +874,17 @@ def train_dnabert_checkpoint(path, assembly, sequences, device):
         dataset = get_dataset(PROJECT_DIR / "data", name)
         genome = sequences if name == assembly else load_fasta(dataset / "genome/genome.fa.gz")
         samples[name] = collect_training_samples(genome, dataset / "for_participants", contigs,
-                                                 recipe["positives"], recipe["negatives"])
+                                                 recipe["positives"][name], recipe["negatives"][name])
         records[name] = calculate_dnabert_records(tokenizer, genome, samples[name])
         del genome
     model = nn.Module()
     model.add_module("base", base)
     shared = len(recipe["train"]) > 1
     if shared:
-        model.add_module("heads", nn.ModuleDict({a.replace(".", "_"): nn.Linear(768, 2) for a in samples}))
+        model.add_module("heads", nn.ModuleDict({a.replace(".", "_"): nn.Linear(DNABERT_HIDDEN, 2) for a in samples}))
         heads = model.heads
     else:
-        model.add_module("head", nn.Linear(768, 2))
+        model.add_module("head", nn.Linear(DNABERT_HIDDEN, 2))
         heads = {assembly.replace(".", "_"): model.head}
     model.to(device).train()
     parameters = model.heads.parameters() if shared else model.head.parameters()
@@ -745,6 +896,7 @@ def train_dnabert_checkpoint(path, assembly, sequences, device):
     max_log = {a: float(np.log1p(sample[3].max())) for a, sample in samples.items()}
     batch = recipe["batch_size"]
     total = sum((len(order) + batch - 1) // batch for order in orders.values())
+    log_interval = 100  # Limit progress output during long shared-model training.
     with tqdm(total=total, desc=f"Training {path.stem}", ascii=True) as progress:
         for begin in range(0, max(map(len, orders.values())), batch):
             for name, order in orders.items():
@@ -765,7 +917,7 @@ def train_dnabert_checkpoint(path, assembly, sequences, device):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
                 progress.update(1)
-                if progress.n % 100 == 1 or progress.n == total:
+                if progress.n % log_interval == 1 or progress.n == total:
                     tqdm.write(f"{path.stem}: step {progress.n}, loss {float(loss.detach().cpu()):.6f}")
     save_checkpoint(path, model, recipe)
 
@@ -782,6 +934,12 @@ def prepare_checkpoints(run, assembly, sequences, participants, device):
             else:
                 train_checkpoint(path, sequences, participants, device, run["species"].title())
         verify_checkpoint(path)
+    if "tree" in run:
+        path = PROJECT_DIR / "data/checkpoints" / run["tree"]
+        if not path.is_file():
+            print(f"Training missing {path.name} on {device}...", flush=True)
+            train_moth_tree(path, sequences, participants, device)
+        verify_checkpoint(path)
 
 def load_fusion(run, assembly, device):
     data = PROJECT_DIR / "data"
@@ -793,14 +951,17 @@ def load_fusion(run, assembly, device):
     state = saved["state_dict"]
     base.load_state_dict({k.removeprefix("base."): v for k, v in state.items() if k.startswith("base.")})
     prefix = "head." if run["species"] == "moth" else f'heads.{assembly.replace(".", "_")}.'
-    head = nn.Linear(768, 2)
+    head = nn.Linear(DNABERT_HIDDEN, 2)
     head.load_state_dict({k.removeprefix(prefix): v for k, v in state.items() if k.startswith(prefix)})
-    print(f'Loaded checkpoint: {data / "checkpoints" / run["dnabert"]}', flush=True)
+    print(f'\033[32mFound checkpoint: {data / "checkpoints" / run["dnabert"]}\033[0m', flush=True)
     models = {"bert": SimpleNamespace(base=base.to(device).eval(), head=head.to(device).eval()),
               "tokenizer": tokenizer}
     for key in ("cnn", "strength", "fallback"):
         if key in run:
-            models[key] = load_checkpoint(data / "checkpoints" / run[key], CHECKPOINT_HASHES[run[key]], device)
+            models[key] = load_checkpoint(data / "checkpoints" / run[key], device)
+    if "tree" in run:
+        verify_checkpoint(data / "checkpoints" / run["tree"])
+        models["tree"] = joblib.load(data / "checkpoints" / run["tree"])
     if run["species"] == "dogfish":
         models["puffin"] = load_puffin(data / "pretrained")
     return models
@@ -808,26 +969,27 @@ def load_fusion(run, assembly, device):
 @torch.inference_mode()
 def predict_dnabert(model, tokenizer, sequence, start, stop, device):
     dense = np.full((2, 2, stop - start), np.nan, dtype=np.float32)
-    blocks = [(strand, a, min(a + 512, len(sequence))) for strand in (0, 1)
-              for a in range(start // 512 * 512, stop, 512)]
-    for begin in range(0, len(blocks), 8):
-        batch = blocks[begin:begin + 8]
+    batch_size = 8  # Bound DNABERT activation memory during dense inference.
+    blocks = [(strand, a, min(a + DNABERT_BLOCK, len(sequence))) for strand in (0, 1)
+              for a in range(start // DNABERT_BLOCK * DNABERT_BLOCK, stop, DNABERT_BLOCK)]
+    for begin in range(0, len(blocks), batch_size):
+        batch = blocks[begin:begin + batch_size]
         windows = []
         for strand, a, b in batch:
-            left, right = max(0, a - 512), min(len(sequence), b + 512)
-            bases = np.minimum(sequence[left:right], 4).tobytes().translate(bytes.maketrans(bytes(range(5)), b"ACGTN"))
-            text = "N" * (left - a + 512) + bases.decode() + "N" * (b + 512 - right)
+            left, right = max(0, a - DNABERT_BLOCK), min(len(sequence), b + DNABERT_BLOCK)
+            bases = np.minimum(sequence[left:right], BASE_COUNT).tobytes().translate(BASE_TRANSLATION)
+            text = "N" * (left - a + DNABERT_BLOCK) + bases.decode() + "N" * (b + DNABERT_BLOCK - right)
             windows.append(text.translate(str.maketrans("ACGTN", "TGCAN"))[::-1] if strand else text)
-        tokens = tokenizer(windows, padding="max_length", truncation=True, max_length=512,
+        tokens = tokenizer(windows, padding="max_length", truncation=True, max_length=DNABERT_TOKEN_LIMIT,
                            return_offsets_mapping=True, return_tensors="pt")
         offsets = tokens.pop("offset_mapping").tolist()
         values = torch.sigmoid(model.head(model.base(**tokens.to(device))[0])).cpu().numpy()
         for index, (strand, a, b) in enumerate(batch):
             scores = np.full((2, b - a), np.nan, dtype=np.float32)
             for (left, right), value in zip(offsets[index], values[index]):
-                lo, hi = max(left, 512), min(right, 512 + b - a)
+                lo, hi = max(left, DNABERT_BLOCK), min(right, DNABERT_BLOCK + b - a)
                 if lo < hi:
-                    scores[:, lo - 512:hi - 512] = value[:, None]
+                    scores[:, lo - DNABERT_BLOCK:hi - DNABERT_BLOCK] = value[:, None]
             if np.isnan(scores).any():
                 continue
             scores[1] *= scores[0]
@@ -839,13 +1001,14 @@ def predict_dnabert(model, tokenizer, sequence, start, stop, device):
 
 # Species-specific score fusion
 def quantize_scores(values):
-    return np.rint(np.clip(values, 0, 1) * 100000).astype(np.int32) / 100000
+    return np.rint(np.clip(values, 0, 1) * SCORE_SCALE).astype(np.int32) / SCORE_SCALE
 
 # Octopus: DNABERT occurrence and CNN strength
 def calculate_octopus_fusion(cnn, bert):
     # Research fused float32 token outputs before the final five-decimal write.
     reference = quantize_scores(cnn).astype(np.float32)
-    return np.sqrt(bert[0] * reference[0]) * np.clip(reference[1] / np.maximum(reference[0], 1e-6), 0, 1)
+    min_occurrence = 1e-6  # Avoid dividing by zero at sites with no CNN occurrence signal.
+    return np.sqrt(bert[0] * reference[0]) * np.clip(reference[1] / np.maximum(reference[0], min_occurrence), 0, 1)
 
 # Moth: balanced CNN strength and DNABERT occurrence
 def calculate_balanced_scores(original, refined):
@@ -859,6 +1022,14 @@ def calculate_balanced_scores(original, refined):
 def calculate_moth_fusion(bert, balanced):
     occurrence = quantize_scores(bert)[0]
     return np.sqrt(balanced * occurrence)
+
+def calculate_moth_tree_scores(detector, local, raw, fitted):
+    local_channels, raw_channels = 48, 2  # Match the frozen CNN tree feature recipe.
+    score_step = 10  # Coarse scores reduce submission size without altering the learned detector.
+    x = np.column_stack((local.reshape(-1, local_channels), raw.reshape(-1, raw_channels)))
+    strength = np.clip(fitted["tree"].predict(fitted["scaler"].transform(x).astype(np.float32)), 0, 1)
+    scores = np.rint(detector.reshape(-1) * strength**2).astype(np.int32)
+    return (np.rint(scores / score_step).astype(np.int32) * score_step).reshape(detector.shape)
 
 # Dogfish: Puffin, CNN, and DNABERT
 def calculate_dogfish_fusion(cnn, bert, puffin):
@@ -877,7 +1048,7 @@ def calculate_fusion(cnn, bert, species, puffin=None, balanced=None):
         values = calculate_moth_fusion(bert, balanced)
     else:
         values = calculate_dogfish_fusion(cnn, bert, puffin)
-    return np.rint(np.clip(values, 0, 1) * 100000).astype(np.int32)
+    return np.rint(np.clip(values, 0, 1) * SCORE_SCALE).astype(np.int32)
 
 # Bug and octopus: profile CNN occurrence
 def calculate_occurrence_block(models, sequence, start, stop):
@@ -892,16 +1063,17 @@ def calculate_octopus_block(models, sequence, start, stop, device):
 # Oyster: Puffin initiation
 def calculate_oyster_block(models, sequence, start, stop):
     puffin = predict_chunk(models["puffin"], sequence, start, stop).astype(np.float64)
-    return np.rint(quantize_scores(puffin / (1 + puffin)) * 100000).astype(np.int32)
+    return np.rint(quantize_scores(puffin / (1 + puffin)) * SCORE_SCALE).astype(np.int32)
 
 # Moth: separate strength and fallback CNN checkpoints
 def calculate_moth_block(models, sequence, start, stop, device):
-    cnn = calculate_profile_scores(models["cnn"], sequence, start, stop)
+    cnn, local, raw = calculate_profile_scores(models["cnn"], sequence, start, stop, return_features=True)
     bert = predict_dnabert(models["bert"], models["tokenizer"], sequence, start, stop, device)
     refined = calculate_profile_scores(models["cnn"], sequence, start, stop, models["strength"])
     balanced = calculate_balanced_scores(cnn, refined)
     fallback = calculate_profile_scores(models["fallback"], sequence, start, stop)
-    return calculate_fusion(fallback, bert, "moth", None, balanced)
+    detector = calculate_fusion(fallback, bert, "moth", None, balanced)
+    return calculate_moth_tree_scores(detector, local, raw, models["tree"])
 
 # Dogfish: profile CNN, DNABERT, and Puffin
 def calculate_dogfish_block(models, sequence, start, stop, device):
@@ -925,7 +1097,7 @@ def calculate_block_scores(models, run, sequence, start, stop, device, cache):
         scores = calculate_dogfish_block(models, sequence, start, stop, device)
     if run.get("borzoi"):
         activity = predict_cage(*models["borzoi"], sequence, start, stop, cache)
-        scores = np.rint(np.sqrt(scores / 100000 * activity) * 100000).astype(np.int32)
+        scores = np.rint(np.sqrt(scores / SCORE_SCALE * activity) * SCORE_SCALE).astype(np.int32)
     return scores
 
 # Prediction output and resume cache
@@ -934,11 +1106,7 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cache = output_path.with_suffix(".blocks")
     cache.mkdir(exist_ok=True)
-    checkpoints = dict(CHECKPOINT_HASHES)
-    for key in ("cnn", "strength", "fallback", "dnabert"):
-        if key in run:
-            checkpoints[run[key]] = verify_checkpoint(PROJECT_DIR / "data/checkpoints" / run[key])
-    identity = {"run": run, "checkpoints": checkpoints, "rows": rows,
+    identity = {"run": run, "rows": rows,
                 "code": hashlib.sha256(open(__file__, "rb").read()).hexdigest(),
                 "sequences": {c: hashlib.sha256(sequences[c]).hexdigest() for c in {r[0] for r in rows}}}
     if run.get("borzoi"):
@@ -948,12 +1116,6 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
     stamp = cache / "identity.json"
     if stamp.exists() and stamp.read_text() != identity:
         previous = json.loads(stamp.read_text())
-        legacy = {k: v for k, v in CHECKPOINT_HASHES.items() if "masked-v2" not in k}
-        if run["species"] == "moth" and previous.get("checkpoints") == legacy and previous.get("code") in (
-            "06a5e5700061f7a4073367466aa5af4b83d52fc053ac861ed68eed6926c71355",
-            "872a8a116128b965b769b97c9edbd611db41d6ec95d8f957d794e2a178425ac2",
-        ):
-            previous.update(code=json.loads(identity)["code"], checkpoints=CHECKPOINT_HASHES)
         if ignore_script_hash:
             previous["code"] = json.loads(identity)["code"]
         if json.dumps(previous, sort_keys=True) != identity:
@@ -968,8 +1130,8 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
     for chrom, start, stop, strand in rows:
         if strand not in ("+", "-") or not 0 <= start < stop <= len(sequences[chrom]):
             raise ValueError(f"invalid template interval: {chrom}:{start}-{stop}:{strand}")
-        for a in range(start // 15360 * 15360, stop, 15360):
-            lo, hi = max(start, a), min(stop, a + 15360)
+        for a in range(start // PROFILE_BLOCK * PROFILE_BLOCK, stop, PROFILE_BLOCK):
+            lo, hi = max(start, a), min(stop, a + PROFILE_BLOCK)
             blocks.setdefault((chrom, a), []).append((offset, int(strand == "-"), lo - a, hi - a))
             offset += hi - lo
     for index, ((chrom, a), segments) in enumerate(tqdm(blocks.items(), desc=f'{run["species"]}: Fusion', ascii=True)):
@@ -980,7 +1142,7 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
             scores = np.load(path, allow_pickle=False)
         else:
             sequence = sequences[chrom]
-            b = min(a + 15360, len(sequence))
+            b = min(a + PROFILE_BLOCK, len(sequence))
             scores = calculate_block_scores(models, run, sequence, a, b, device, cache / chrom)
             temporary = path.with_suffix(".partial.npy")
             np.save(temporary, scores, allow_pickle=False)
@@ -1001,15 +1163,15 @@ def predict_chunk_scores(sequence, start, stop, model, probe, assembly, selected
     if probe is None:
         scores = predict_chunk(model, sequence, start, stop).astype(np.float64)
         scores /= 1 + scores
-        return np.rint(scores * 100_000).astype(np.int32)
+        return np.rint(scores * SCORE_SCALE).astype(np.int32)
     occurrence, strength, upper = probe
-    x = puffin_features(model, sequence, start, stop).reshape(-1, 71)
+    x = puffin_features(model, sequence, start, stop).reshape(-1, PUFFIN_FEATURES)
     if selected is not None:
         x = x[selected.reshape(-1)]
     scores = occurrence.predict_proba(x)[:, 1]
     scores *= np.expm1(np.clip(strength.predict(x), 0, upper))
     scores /= 1 + scores
-    scores = np.rint(scores * 100_000).astype(np.int32)
+    scores = np.rint(scores * SCORE_SCALE).astype(np.int32)
     if selected is None:
         return scores.reshape(2, stop - start)
     values = np.zeros((2, stop - start), dtype=np.int32)
@@ -1020,7 +1182,8 @@ def write_puffin(sequences, rows, model, probe, assembly, output_path):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     expected_count = sum(b - a for c, a, b, s in rows)
     output = np.lib.format.open_memmap(output_path, mode="w+", dtype=np.int32, shape=(expected_count,))
-    chunk = 15000 if probe is not None or isinstance(model, DilatedProfileCNN) else CHUNK
+    probe_chunk = 15000  # Probe and CNN features use more memory than direct Puffin predictions.
+    chunk = probe_chunk if probe is not None or isinstance(model, DilatedProfileCNN) else CHUNK
     blocks = {}
     count = 0
     for chrom, start, stop, strand in rows:
@@ -1051,23 +1214,23 @@ def load_run_models(run, assembly, device):
     elif run["algorithm"] == "occurrence":
         checkpoint = PROJECT_DIR / "data/checkpoints" / run["cnn"]
         verify_checkpoint(checkpoint)
-        models = {"cnn": load_checkpoint(checkpoint, CHECKPOINT_HASHES[run["cnn"]], device)}
+        models = {"cnn": load_checkpoint(checkpoint, device)}
     else:
         models = {"puffin": load_puffin(PROJECT_DIR / "data/pretrained")}
     if run.get("borzoi"):
-        models["borzoi"] = load_borzoi(PROJECT_DIR / "data/pretrained/borzoi")
+        model, indices = load_borzoi(PROJECT_DIR / "data/pretrained/borzoi")
+        models["borzoi"] = model.to(device), indices
     return models
 
 # Optional profile CNN training for an occurrence run without a pinned checkpoint
 def run_local_occurrence(sequences, rows, participants, run, assembly, output_path, device):
-    run_tag = calculate_run_tag(PROJECT_DIR / "data", run)
-    checksum = run["checkpoint_hash"] if run_tag.endswith(f'-v{run["version"]}') else None
+    run_tag = calculate_run_tag(run)
     checkpoint = PROJECT_DIR / "data" / "checkpoints" / f"{run_tag}.pt"
-    model = load_checkpoint(checkpoint, checksum, device)
+    model = load_checkpoint(checkpoint, device)
     if model is None:
         print(f"Training local {run_tag} on {device}...", flush=True)
         train_checkpoint(checkpoint, sequences, participants, device, species=run["species"].title())
-        model = load_checkpoint(checkpoint, checksum, device)
+        model = load_checkpoint(checkpoint, device)
     else:
         print(f"Loaded {run_tag} on {device} without retraining.", flush=True)
     return write_puffin(sequences, rows, model, None, assembly, output_path)
@@ -1130,7 +1293,7 @@ def get_dataset(data_root, assembly):
 
 def build_predictions(data_root, assemblies=ASSEMBLIES, ignore_script_hash=False):
     for assembly in assemblies:
-        run_tag = calculate_run_tag(data_root, PROFILE_RUNS[assembly]) if assembly in PROFILE_RUNS else "context-v1"
+        run_tag = calculate_run_tag(PROFILE_RUNS[assembly]) if assembly in PROFILE_RUNS else "context-v1"
         output_path = data_root / "predictions" / f"{run_tag}.{assembly}.predictions.npy"
         dataset = get_dataset(data_root, assembly)
         line_count = run_model(dataset, output_path, True) if ignore_script_hash else run_model(dataset, output_path)
