@@ -46,12 +46,11 @@ import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
-from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
-from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from tqdm import tqdm
 
 from common import (BORZOI_HASHES, BORZOI_TARGETS_SHA256, DNABERT_HASHES, PROFILE_RUNS,
-                    PROJECT_DIR, SPECIES_ASSEMBLIES, calculate_run_tag, print_error)
+                    PROJECT_DIR, SPECIES_ASSEMBLIES, calculate_run_tag, print_error, print_success, print_warning)
 from prepare import ASSEMBLIES, check_dataset, find_replicate_paths
 
 K = 6  # Six-base context for the simple sequence baseline.
@@ -347,7 +346,7 @@ def write_predictions(sequences, template_path, core_scores, flank_scores, outpu
     line_count = 0
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output = np.lib.format.open_memmap(output_path, mode="w+", dtype=np.int32, shape=(expected_lines,))
-    with tqdm(total=expected_lines, desc="Writing predictions", unit="positions", ascii=True) as progress:
+    with tqdm(total=expected_lines, desc="Predicting", unit="positions", ascii=True) as progress:
         for chrom, start, stop, strand in read_bed_rows(template_path):
             try:
                 sequence = sequences[chrom]
@@ -450,22 +449,27 @@ class DilatedProfileCNN(nn.Module):
         self.stem = nn.Conv1d(4, stem_channels, stem_kernel, padding=stem_kernel // 2)
         self.blocks = nn.ModuleList(ResidualDilatedBlock(stem_channels, 2**power) for power in range(dilation_levels))
         self.output = nn.Conv1d(stem_channels, 2, 1)
-    def forward(self, x, return_features=False):
+    def forward(self, x, return_features=False, return_multidepth=False):
         x = self.stem(x)
-        for block in self.blocks:
+        intermediate = []
+        for index, block in enumerate(self.blocks):
             x = block(x)
+            if return_multidepth and index in (2, 5, 8):
+                intermediate.append(F.gelu(x))
         features = F.gelu(x)
         logits = self.output(features)
+        if return_multidepth:
+            return features, logits, torch.cat(intermediate, dim=1)
         return (features, logits) if return_features else logits
 
 def load_checkpoint(path, device):
     if not path.is_file():
-        print(f"\033[38;5;208mMissing checkpoint: {path}\033[0m", flush=True)
+        print_warning(f"Missing checkpoint: {path}")
         return None
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     model = DilatedProfileCNN()
     model.load_state_dict(checkpoint["state_dict"], strict=True)
-    print(f"\033[32mFound checkpoint: {path}\033[0m", flush=True)
+    print_success(f"Found checkpoint: {path}")
     return model.to(device).eval()
 
 def encode_profile_examples(sequences, chroms, positions, strands, radius):
@@ -609,9 +613,10 @@ def calculate_moth_tree_recipe(participants):
     backbone = verify_checkpoint(PROJECT_DIR / "data/checkpoints" / PROFILE_RUNS["ilPloInte3.2"]["cnn"])
     return {"version": PROFILE_RUNS["ilPloInte3.2"]["version"], "train": contigs, "sources": checksums,
             "backbone": backbone,
-            "target": "all-positive pooled log1p count", "features": "48 local CNN plus 2 raw logits",
-            "tree": {"iterations": 120, "leaves": 31, "learning_rate": 0.05, "min_leaf": 25, "l2": 1},
-            "feature_version": 1}
+            "target": "all-positive pooled log1p count", "features": "48 final CNN plus 2 raw logits plus 144 intermediate CNN",
+            "tree": {"n_estimators": 128, "min_samples_leaf": 25, "max_features": 0.5,
+                     "n_jobs": 4, "random_state": 0},
+            "feature_version": 2}
 
 def train_moth_tree(path, sequences, participants, device):
     recipe = calculate_moth_tree_recipe(participants)
@@ -628,7 +633,7 @@ def train_moth_tree(path, sequences, participants, device):
     stamp.write_text(json.dumps(identity, sort_keys=True))
     chroms, positions, strands, counts, _ = collect_training_samples(
         sequences, participants, recipe["train"], positives=None, negatives=0)
-    feature_count = 50  # 48 CNN hidden channels and two raw output logits.
+    feature_count = 194  # Final 48 CNN channels, two raw logits, and 144 intermediate channels.
     matrices = []
     for chrom in tqdm(recipe["train"], desc="Moth: Count-tree features", ascii=True):
         selected = np.flatnonzero(chroms == chrom)
@@ -648,11 +653,12 @@ def train_moth_tree(path, sequences, participants, device):
             for start in np.unique(sorted_positions // PROFILE_BLOCK * PROFILE_BLOCK):
                 chosen = order[np.searchsorted(sorted_positions, start):
                                np.searchsorted(sorted_positions, start + PROFILE_BLOCK)]
-                _, local, raw = calculate_profile_scores(model, sequences[chrom], int(start),
-                                                          min(int(start) + PROFILE_BLOCK, len(sequences[chrom])),
-                                                          return_features=True)
+                _, local, raw, intermediate = calculate_profile_scores(
+                    model, sequences[chrom], int(start), min(int(start) + PROFILE_BLOCK, len(sequences[chrom])),
+                    return_multidepth=True)
                 x[chosen] = np.column_stack((local[s[chosen], p[chosen] - start],
-                                             raw[s[chosen], p[chosen] - start]))
+                                             raw[s[chosen], p[chosen] - start],
+                                             intermediate[s[chosen], p[chosen] - start]))
                 if str(device) == "mps":
                     torch.mps.empty_cache()
             partial = cache / f"{chrom}.partial.npz"
@@ -662,15 +668,12 @@ def train_moth_tree(path, sequences, participants, device):
                 checksum.write_text(hashlib.file_digest(stream, "sha256").hexdigest())
         matrices.append(x)
     x = np.concatenate(matrices)
-    scaler = StandardScaler().fit(x)
     y = np.log1p(counts) / np.log1p(counts.max())
-    tree = HistGradientBoostingRegressor(loss="squared_error", learning_rate=0.05, max_iter=120,
-                                         max_leaf_nodes=31, min_samples_leaf=25, l2_regularization=1,
-                                         early_stopping=False, random_state=0)
-    tree.fit(scaler.transform(x).astype(np.float32), y)
+    tree = ExtraTreesRegressor(**recipe["tree"])
+    tree.fit(x, y)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(".partial.joblib")
-    joblib.dump({"scaler": scaler, "tree": tree}, partial)
+    joblib.dump(tree, partial)
     path.with_suffix(".json").write_text(json.dumps({"recipe": recipe, "positive_sites": len(counts),
                                                     "device": str(device)},
                                                    sort_keys=True))
@@ -765,7 +768,8 @@ def predict_moth(model, sequence, start, stop):
     return np.rint(calculate_profile_scores(model, sequence, start, stop)[0] * SCORE_SCALE).astype(np.int32)
 
 @torch.inference_mode()
-def calculate_profile_scores(model, sequence, start, stop, strength_model=None, return_features=False):
+def calculate_profile_scores(model, sequence, start, stop, strength_model=None, return_features=False,
+                             return_multidepth=False):
     radius = model.radius
     encoded = np.zeros((1, BASE_COUNT, stop - start + 2 * radius), dtype=np.float32)
     left, right = max(0, start - radius), min(len(sequence), stop + radius)
@@ -774,11 +778,17 @@ def calculate_profile_scores(model, sequence, start, stop, strength_model=None, 
     encoded[0, bases[valid], np.flatnonzero(valid) + left - (start - radius)] = 1
     x = torch.from_numpy(encoded).to(next(model.parameters()).device)
     x = torch.cat((x, x.flip([1, 2])), 0)
-    if return_features:
-        hidden, logits = model(x, return_features=True)
+    if return_features or return_multidepth:
+        if return_multidepth:
+            hidden, logits, intermediate = model(x, return_multidepth=True)
+        else:
+            hidden, logits = model(x, return_features=True)
         local = hidden[:, :, radius:radius + stop - start].transpose(1, 2).cpu().numpy()
         raw_features = logits[:, :, radius:radius + stop - start].transpose(1, 2).cpu().numpy()
         local, raw_features = [np.stack((values[0], values[1, ::-1])) for values in (local, raw_features)]
+        if return_multidepth:
+            intermediate = intermediate[:, :, radius:radius + stop - start].transpose(1, 2).cpu().numpy()
+            intermediate = np.stack((intermediate[0], intermediate[1, ::-1]))
         raw = logits[:, :, radius:radius + stop - start]
     else:
         raw = model(x)[:, :, radius:radius + stop - start]
@@ -786,6 +796,8 @@ def calculate_profile_scores(model, sequence, start, stop, strength_model=None, 
     occurrence = torch.sigmoid(raw[:, 0])
     scores = torch.stack((occurrence, occurrence * torch.sigmoid(strength[:, 1]))).cpu().numpy()
     scores[:, 1] = scores[:, 1, ::-1]
+    if return_multidepth:
+        return scores, local, raw_features, intermediate
     return (scores, local, raw_features) if return_features else scores
 
 # Cached file verification
@@ -953,7 +965,7 @@ def load_fusion(run, assembly, device):
     prefix = "head." if run["species"] == "moth" else f'heads.{assembly.replace(".", "_")}.'
     head = nn.Linear(DNABERT_HIDDEN, 2)
     head.load_state_dict({k.removeprefix(prefix): v for k, v in state.items() if k.startswith(prefix)})
-    print(f'\033[32mFound checkpoint: {data / "checkpoints" / run["dnabert"]}\033[0m', flush=True)
+    print_success(f'Found checkpoint: {data / "checkpoints" / run["dnabert"]}')
     models = {"bert": SimpleNamespace(base=base.to(device).eval(), head=head.to(device).eval()),
               "tokenizer": tokenizer}
     for key in ("cnn", "strength", "fallback"):
@@ -1023,11 +1035,12 @@ def calculate_moth_fusion(bert, balanced):
     occurrence = quantize_scores(bert)[0]
     return np.sqrt(balanced * occurrence)
 
-def calculate_moth_tree_scores(detector, local, raw, fitted):
-    local_channels, raw_channels = 48, 2  # Match the frozen CNN tree feature recipe.
+def calculate_moth_tree_scores(detector, local, raw, intermediate, fitted):
+    local_channels, raw_channels, intermediate_channels = 48, 2, 144  # Match the frozen CNN tree feature recipe.
     score_step = 10  # Coarse scores reduce submission size without altering the learned detector.
-    x = np.column_stack((local.reshape(-1, local_channels), raw.reshape(-1, raw_channels)))
-    strength = np.clip(fitted["tree"].predict(fitted["scaler"].transform(x).astype(np.float32)), 0, 1)
+    x = np.column_stack((local.reshape(-1, local_channels), raw.reshape(-1, raw_channels),
+                         intermediate.reshape(-1, intermediate_channels)))
+    strength = np.clip(fitted.predict(x), 0, 1)
     scores = np.rint(detector.reshape(-1) * strength**2).astype(np.int32)
     return (np.rint(scores / score_step).astype(np.int32) * score_step).reshape(detector.shape)
 
@@ -1067,13 +1080,14 @@ def calculate_oyster_block(models, sequence, start, stop):
 
 # Moth: separate strength and fallback CNN checkpoints
 def calculate_moth_block(models, sequence, start, stop, device):
-    cnn, local, raw = calculate_profile_scores(models["cnn"], sequence, start, stop, return_features=True)
+    cnn, local, raw, intermediate = calculate_profile_scores(models["cnn"], sequence, start, stop,
+                                                              return_multidepth=True)
     bert = predict_dnabert(models["bert"], models["tokenizer"], sequence, start, stop, device)
     refined = calculate_profile_scores(models["cnn"], sequence, start, stop, models["strength"])
     balanced = calculate_balanced_scores(cnn, refined)
     fallback = calculate_profile_scores(models["fallback"], sequence, start, stop)
     detector = calculate_fusion(fallback, bert, "moth", None, balanced)
-    return calculate_moth_tree_scores(detector, local, raw, models["tree"])
+    return calculate_moth_tree_scores(detector, local, raw, intermediate, models["tree"])
 
 # Dogfish: profile CNN, DNABERT, and Puffin
 def calculate_dogfish_block(models, sequence, start, stop, device):
@@ -1134,7 +1148,7 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
             lo, hi = max(start, a), min(stop, a + PROFILE_BLOCK)
             blocks.setdefault((chrom, a), []).append((offset, int(strand == "-"), lo - a, hi - a))
             offset += hi - lo
-    for index, ((chrom, a), segments) in enumerate(tqdm(blocks.items(), desc=f'{run["species"]}: Fusion', ascii=True)):
+    for index, ((chrom, a), segments) in enumerate(tqdm(blocks.items(), desc="Predicting", ascii=True)):
         path = cache / f"{index}.npy"
         checksum = path.with_suffix(".sha256")
         if path.exists() and checksum.exists():
@@ -1194,7 +1208,7 @@ def write_puffin(sequences, rows, model, probe, assembly, output_path):
             lo, hi = max(start, a), min(stop, b)
             blocks.setdefault((chrom, a), []).append((count, int(strand == "-"), lo - a, hi - a))
             count += hi - lo
-    with tqdm(total=expected_count, desc="Writing predictions", unit="positions", ascii=True) as bar:
+    with tqdm(total=expected_count, desc="Predicting", unit="positions", ascii=True) as bar:
         for (chrom, a), segments in blocks.items():
             b = min(a + chunk, len(sequences[chrom]))
             selected = np.zeros((2, b - a), dtype=np.bool_)

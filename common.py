@@ -28,12 +28,12 @@ PROFILE_RUNS = {
     "ilPloInte3.2": {
         "species": "moth",
         "algorithm": "fusion",
-        "version": 5,
-        "cnn": "moth-occurrence-full-v5.pt",
-        "fallback": "moth-cnn-full-v5.pt",
-        "strength": "moth-strength-full-v5.pt",
-        "dnabert": "dnabert-moth-full-v5.pt",
-        "tree": "moth-count-tree-full-v5.joblib",
+        "version": 6,
+        "cnn": "moth-occurrence-full-v6.pt",
+        "fallback": "moth-cnn-full-v6.pt",
+        "strength": "moth-strength-full-v6.pt",
+        "dnabert": "dnabert-moth-full-v6.pt",
+        "tree": "moth-multidepth-tree-full-v6.joblib",
     },
     "sSquSuc5.hap2": {
         "species": "dogfish",
@@ -70,3 +70,9 @@ SPECIES_ASSEMBLIES = {run["species"].title(): assembly for assembly, run in PROF
 
 def print_error(message):
     print(f"\033[31merror: {message}\033[0m", file=sys.stderr)
+
+def print_success(message):
+    print(f"\033[32m{message}\033[0m", flush=True)
+
+def print_warning(message):
+    print(f"\033[38;5;208m{message}\033[0m", flush=True)
