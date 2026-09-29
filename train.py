@@ -32,12 +32,14 @@ DAMAGE.
 """
 
 import csv
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import json
 import os
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -63,6 +65,9 @@ CHUNK = 32768  # Bound Puffin feature extraction memory.
 SCORE_SCALE = 100_000
 # Keep CNN inference blocks below the memory limit of the smallest supported device.
 PROFILE_BLOCK = 15360
+MULTISCALE_LENGTH = 8192
+MULTISCALE_CROP = 512
+MULTISCALE_STRIDE = MULTISCALE_LENGTH - 2 * MULTISCALE_CROP
 # DNABERT predicts a central block with one block of context on each side.
 DNABERT_BLOCK = 512
 DNABERT_TOKEN_LIMIT = 512  # Tokenizer truncation limit of the pretrained model.
@@ -191,6 +196,13 @@ def load_dnabert(directory):
 
 #################################################################################
 
+def encode_case_sequence(sequence):
+    lookup = np.full(256, 8, dtype=np.uint8)
+    for code, bases in enumerate((b"Aa", b"Cc", b"Gg", b"Tt")):
+        lookup[bases[0]] = code
+        lookup[bases[1]] = code + 4
+    return lookup[np.frombuffer(sequence, dtype=np.uint8)]
+
 def encode_sequence(sequence):
     byte_values = 256  # FASTA input is read as raw bytes before base lookup.
     lookup = np.full(byte_values, UNKNOWN_BASE, dtype=np.uint8)
@@ -198,7 +210,7 @@ def encode_sequence(sequence):
         lookup[np.frombuffer(bases, dtype=np.uint8)] = code
     return lookup[np.frombuffer(sequence, dtype=np.uint8)]
 
-def load_fasta(path):
+def load_fasta(path, preserve_case=False):
     sequences = {}
     name = None
     chunks = []
@@ -207,7 +219,7 @@ def load_fasta(path):
             return
         if name in sequences:
             raise ValueError(f"duplicate FASTA sequence {name!r}")
-        sequences[name] = encode_sequence(b"".join(chunks))
+        sequences[name] = (encode_case_sequence if preserve_case else encode_sequence)(b"".join(chunks))
     with gzip.open(path, "rb") as fasta:
         for line_number, raw_line in enumerate(fasta, start=1):
             line = raw_line.strip()
@@ -431,7 +443,7 @@ def fit_probe(sequences, participants, model, assembly):
     print(f"{assembly}: Probe training complete.", flush=True)
     return occurrence, strength, float(np.log1p(y.max()))
 
-# Profile CNN: moth, bug, octopus, and dogfish
+# Profile CNN: bug and dogfish
 class ResidualDilatedBlock(nn.Module):
     def __init__(self, channels, dilation):
         super().__init__()
@@ -461,6 +473,73 @@ class DilatedProfileCNN(nn.Module):
         if return_multidepth:
             return features, logits, torch.cat(intermediate, dim=1)
         return (features, logits) if return_features else logits
+
+class MultiScaleResidualBlock(nn.Module):
+    def __init__(self, channels, dilation):
+        super().__init__()
+        self.first = nn.Conv1d(channels, channels, 5, padding=2 * dilation, dilation=dilation)
+        self.first_norm = nn.BatchNorm1d(channels)
+        self.second = nn.Conv1d(channels, channels, 5, padding=2 * dilation, dilation=dilation)
+        self.second_norm = nn.BatchNorm1d(channels)
+    def forward(self, x):
+        return F.gelu(x + self.second_norm(self.second(F.gelu(self.first_norm(self.first(x))))))
+
+class MultiScaleCNN(nn.Module):
+    def __init__(self):
+        super().__init__()
+        local_channels = 64
+        self.stem = nn.Sequential(nn.Conv1d(6, local_channels, 11, padding=5),
+                                  nn.BatchNorm1d(local_channels), nn.GELU())
+        self.local = nn.Sequential(MultiScaleResidualBlock(local_channels, 1),
+                                   MultiScaleResidualBlock(local_channels, 2))
+        self.down = nn.ModuleList()
+        self.blocks = nn.ModuleList()
+        self.up = nn.ModuleList()
+        previous = local_channels
+        for channels in (96, 128, 160, 192):
+            self.down.append(nn.Sequential(nn.Conv1d(previous, channels, 9, stride=4, padding=4),
+                                           nn.BatchNorm1d(channels), nn.GELU()))
+            self.blocks.append(nn.Sequential(MultiScaleResidualBlock(channels, 1),
+                                             MultiScaleResidualBlock(channels, 3)))
+            self.up.append(nn.Conv1d(channels, local_channels, 1))
+            previous = channels
+        self.head = nn.Sequential(nn.Conv1d(local_channels, local_channels, 1), nn.GELU(),
+                                  nn.Conv1d(local_channels, 1, 1))
+        nn.init.constant_(self.head[-1].bias, -8)
+    def forward(self, x):
+        length = x.shape[-1]
+        local = self.local(self.stem(x))
+        fused = local
+        hidden = local
+        for down, blocks, up in zip(self.down, self.blocks, self.up):
+            hidden = blocks(down(hidden))
+            fused = fused + F.interpolate(up(hidden), size=length, mode="linear", align_corners=False)
+        return self.head(fused).squeeze(1)
+
+def calculate_multiscale_code_table(device):
+    table = torch.zeros(9, 6, device=device)
+    for base in range(4):
+        table[base, base] = table[base + 4, base] = 1
+        table[base + 4, 4] = 1
+    table[8, 5] = 1
+    return table
+
+def reverse_complement_multiscale(encoded):
+    return encoded[:, [3, 2, 1, 0, 4, 5], :].flip(-1)
+
+def calculate_multiscale_window(sequence, counts, mask, start):
+    codes = np.full(MULTISCALE_LENGTH, 8, dtype=np.uint8)
+    targets = np.zeros((2, MULTISCALE_LENGTH), dtype=np.float32)
+    valid = np.zeros((2, MULTISCALE_LENGTH), dtype=np.bool_)
+    left, right = max(start, 0), min(start + MULTISCALE_LENGTH, len(sequence))
+    if right > left:
+        dest = slice(left - start, right - start)
+        codes[dest] = sequence[left:right]
+        if counts is not None:
+            targets[:, dest] = counts[:, left:right]
+        if mask is not None:
+            valid[:, dest] = mask[:, left:right]
+    return codes, targets, valid
 
 def load_checkpoint(path, device):
     if not path.is_file():
@@ -512,7 +591,11 @@ def calculate_checkpoint_recipe(name):
             raise ValueError("training and test contigs overlap or training is empty")
     recipe = {"version": PROFILE_RUNS[assembly]["version"], "checkpoint": name, "seed": 0, "epochs": 1,
               "train": train}
-    if name == PROFILE_RUNS[assembly].get("dnabert"):
+    if name == PROFILE_RUNS[assembly].get("multiscale"):
+        recipe.update(batch_size=4, length=MULTISCALE_LENGTH, crop=MULTISCALE_CROP,
+                      minimum_steps=24000 if assembly == "ilPloInte3.2" else 12000,
+                      learning_rate=0.002, weight_decay=0.01)
+    elif name == PROFILE_RUNS[assembly].get("dnabert"):
         # Divide the shared sample budget across all training contigs; cap small assemblies at 500 per contig.
         oyster_sample_budget = 1500
         other_sample_budget = 3000
@@ -526,11 +609,12 @@ def calculate_checkpoint_recipe(name):
                       encoder_learning_rate=0.00001, head_learning_rate=0.001, weight_decay=0.01,
                       pretrained=DNABERT_HASHES)
     else:
-        strength = name == PROFILE_RUNS["ilPloInte3.2"]["strength"]
+        moth_run = PROFILE_RUNS["ilPloInte3.2"]
+        strength = name == moth_run.get("strength")
         # These equivalent-contig budgets limit training time across differently sized species.
         contig_budgets = {"ASM119413v2": 12, "Ofas_2.0": 36, "ilPloInte3.2": 21, "sSquSuc5.hap2": 6}
         fallback_contig_budget = 6
-        budget = (fallback_contig_budget if name == PROFILE_RUNS["ilPloInte3.2"]["fallback"]
+        budget = (fallback_contig_budget if name == moth_run.get("fallback")
                   else contig_budgets[assembly])
         count = len(train[assembly])
         positive_samples_per_contig = 30000
@@ -543,7 +627,7 @@ def calculate_checkpoint_recipe(name):
                       learning_rate=0.00003 if strength else 0.0003, weight_decay=0.0001,
                       flank_mask=assembly in ("ASM119413v2", "Ofas_2.0"), strength_rank=strength)
         if strength:
-            recipe["parent"] = verify_checkpoint(PROJECT_DIR / "data/checkpoints" / PROFILE_RUNS["ilPloInte3.2"]["cnn"])
+            recipe["parent"] = verify_checkpoint(PROJECT_DIR / "data/checkpoints" / moth_run["cnn"])
     return recipe
 
 def verify_checkpoint(path):
@@ -564,6 +648,120 @@ def save_checkpoint(path, model, recipe):
         metadata.write_text(json.dumps({"recipe": recipe}, sort_keys=True))
         metadata.replace(path.with_suffix(".json"))
         temporary_path.replace(path)
+
+def calculate_multiscale_device():
+    if not torch.backends.mps.is_available():
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    times = {}
+    for device in ("cpu", "mps"):
+        model = MultiScaleCNN().to(device).eval()
+        x = torch.zeros(4, 6, MULTISCALE_LENGTH, device=device)
+        with torch.inference_mode():
+            for _ in range(2):
+                model(x)
+            if device == "mps":
+                torch.mps.synchronize()
+            started = time.perf_counter()
+            model(x)
+            if device == "mps":
+                torch.mps.synchronize()
+        times[device] = time.perf_counter() - started
+        del model, x
+        if device == "mps":
+            torch.mps.empty_cache()
+    return min(times, key=times.get)
+
+def calculate_multiscale_training_blocks(rows, sequences, masks, stride=MULTISCALE_STRIDE):
+    blocks = {}
+    for chrom, start, stop, strand in rows:
+        if chrom not in sequences or strand not in ("+", "-") or not 0 <= start < stop <= len(sequences[chrom]):
+            raise ValueError("invalid multiscale training interval")
+        for position in range(start // stride * stride, stop, stride):
+            if masks[chrom][:, position:position + stride].any():
+                blocks[chrom, position] = None
+    return list(blocks)
+
+def collect_multiscale_training_data(sequences, participants):
+    rows = list(read_bed_rows(participants / "template.train.bed.gz"))
+    contigs = list(dict.fromkeys(chrom for chrom, _, _, _ in rows))
+    counts = {chrom: np.zeros((2, len(sequences[chrom])), dtype=np.float32) for chrom in contigs}
+    masks = {chrom: np.zeros((2, len(sequences[chrom])), dtype=np.bool_) for chrom in contigs}
+    for chrom, start, stop, strand in rows:
+        masks[chrom][int(strand == "-"), start:stop] = True
+    for path in find_replicate_paths(participants):
+        with open_text(path) as stream:
+            for line in stream:
+                chrom, start, stop, _, count, strand = line.split()[:6]
+                if chrom in counts:
+                    counts[chrom][int(strand == "-"), int(start):int(stop)] += float(count)
+    blocks = calculate_multiscale_training_blocks(rows, sequences, masks)
+    positives = [(chrom, int(position)) for chrom in contigs
+                 for position in np.flatnonzero(((counts[chrom] > 0) & masks[chrom]).any(axis=0))]
+    if not blocks or not positives:
+        raise ValueError("multiscale training needs labeled intervals and positive sites")
+    return counts, masks, blocks, positives
+
+def calculate_multiscale_loss(log_rate, counts, mask):
+    rate = log_rate.float().clamp(-20, 15)
+    valid = mask.float()
+    return ((torch.exp(rate) - counts.float() * rate) * valid).sum() / valid.sum().clamp_min(1)
+
+def train_multiscale_checkpoint(path, sequences, participants, device):
+    recipe = calculate_checkpoint_recipe(path.name)
+    counts, masks, blocks, positives = collect_multiscale_training_data(sequences, participants)
+    rng = np.random.default_rng(recipe["seed"])
+    rng.shuffle(blocks)
+    recipe["steps"] = max(recipe["minimum_steps"], (len(blocks) + 1) // 2)
+    recipe["device"] = str(device)
+    torch.manual_seed(recipe["seed"])
+    model = MultiScaleCNN().to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=recipe["learning_rate"], weight_decay=recipe["weight_decay"])
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=recipe["learning_rate"],
+                                                    total_steps=recipe["steps"], pct_start=0.05)
+    resume = path.with_suffix(".resume.pt")
+    completed = 0
+    if resume.exists():
+        saved = torch.load(resume, map_location=device, weights_only=True)
+        if saved["recipe"] != recipe:
+            raise ValueError("multiscale resume recipe differs")
+        model.load_state_dict(saved["model"])
+        optimizer.load_state_dict(saved["optimizer"])
+        scheduler.load_state_dict(saved["scheduler"])
+        rng.bit_generator.state = json.loads(saved["rng_state"])
+        completed = saved["completed"]
+    table = calculate_multiscale_code_table(device)
+    model.train()
+    for step in tqdm(range(completed, recipe["steps"]), desc=f"{path.stem}", ascii=True):
+        selected = [blocks[(step * 2 + index) % len(blocks)] for index in range(2)]
+        selected += [(chrom, max(0, position - MULTISCALE_STRIDE // 2))
+                     for chrom, position in (positives[rng.integers(len(positives))] for _ in range(2))]
+        batch = [calculate_multiscale_window(sequences[chrom], counts[chrom], masks[chrom], start - MULTISCALE_CROP)
+                 for chrom, start in selected]
+        codes, targets, valid = (np.stack([item[index] for item in batch]) for index in range(3))
+        x = table[torch.from_numpy(codes).to(device).long()].permute(0, 2, 1)
+        y = torch.from_numpy(targets).to(device)
+        mask = torch.from_numpy(valid).to(device)
+        plus = model(x)[:, MULTISCALE_CROP:-MULTISCALE_CROP]
+        minus = model(reverse_complement_multiscale(x)).flip(-1)[:, MULTISCALE_CROP:-MULTISCALE_CROP]
+        loss = (calculate_multiscale_loss(plus, y[:, 0, MULTISCALE_CROP:-MULTISCALE_CROP],
+                                          mask[:, 0, MULTISCALE_CROP:-MULTISCALE_CROP]) +
+                calculate_multiscale_loss(minus, y[:, 1, MULTISCALE_CROP:-MULTISCALE_CROP],
+                                          mask[:, 1, MULTISCALE_CROP:-MULTISCALE_CROP])) * 0.5
+        if not torch.isfinite(loss):
+            raise RuntimeError("non-finite multiscale training loss")
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        scheduler.step()
+        if (step + 1) % 500 == 0:
+            temporary = resume.with_suffix(".partial.pt")
+            torch.save({"recipe": recipe, "completed": step + 1, "model": model.state_dict(),
+                        "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+                        "rng_state": json.dumps(rng.bit_generator.state)}, temporary)
+            temporary.replace(resume)
+    save_checkpoint(path, model, recipe)
+    resume.unlink(missing_ok=True)
 
 def collect_training_samples(sequences, participants, contigs, positives, negatives):
     rows_by_chrom = {}
@@ -945,14 +1143,16 @@ def train_dnabert_checkpoint(path, assembly, sequences, device):
     save_checkpoint(path, model, recipe)
 
 def prepare_checkpoints(run, assembly, sequences, participants, device):
-    for key in ("cnn", "strength", "fallback", "dnabert"):
+    for key in ("cnn", "strength", "fallback", "dnabert", "multiscale"):
         if key not in run:
             continue
         path = PROJECT_DIR / "data/checkpoints" / run[key]
         if not path.is_file():
             print(f"Training missing {path.name} on {device}...", flush=True)
             torch.set_num_threads(4)
-            if key == "dnabert":
+            if key == "multiscale":
+                train_multiscale_checkpoint(path, sequences, participants, device)
+            elif key == "dnabert":
                 train_dnabert_checkpoint(path, assembly, sequences, device)
             else:
                 train_checkpoint(path, sequences, participants, device, run["species"].title())
@@ -1108,8 +1308,61 @@ def calculate_dogfish_block(models, sequence, start, stop, device):
     puffin = quantize_scores(puffin / (1 + puffin))
     return calculate_fusion(cnn, bert, "dogfish", puffin, None)
 
-# Shared block selection and optional oyster/dogfish Borzoi CAGE
+@torch.inference_mode()
+def calculate_multiscale_block(models, run, sequence, start, stop, device):
+    codes, _, _ = calculate_multiscale_window(sequence, None, None, start - MULTISCALE_CROP)
+    x = models["table"][torch.from_numpy(codes).to(device).long()].T[None]
+    model = models["multiscale"]
+    plus = model(x)[0, MULTISCALE_CROP:MULTISCALE_CROP + stop - start].float().cpu().numpy()
+    minus = model(reverse_complement_multiscale(x))[0].flip(-1)[
+        MULTISCALE_CROP:MULTISCALE_CROP + stop - start].float().cpu().numpy()
+    values = np.stack((plus, minus))
+    unknown = sequence[start:stop] == 8
+    if not np.isfinite(values[:, ~unknown]).all():
+        raise ValueError("non-finite multiscale prediction")
+    if run.get("rank_power"):
+        values[:, unknown] = np.nan
+        return values
+    scores = np.rint(SCORE_SCALE / (1 + np.exp(-np.clip(values, -20, 15)))).astype(np.int32)
+    scores[:, unknown] = 0
+    return scores
+
+def write_rank_power_scores(source, output_path, alpha, chunk_size=1_000_000):
+    rates = np.load(source, mmap_mode="r", allow_pickle=False)
+    count = len(rates)
+    sorted_path = output_path.with_suffix(".sorted.npy")
+    sorted_rates = np.lib.format.open_memmap(sorted_path, mode="w+", dtype=np.float32, shape=(count,))
+    valid_count = 0
+    for start in range(0, count, chunk_size):
+        values = rates[start:start + chunk_size]
+        sorted_rates[start:start + len(values)] = values
+        valid_count += int(np.isfinite(values).sum())
+    sorted_rates.sort()
+    output = np.lib.format.open_memmap(output_path, mode="w+", dtype=np.int32, shape=(count,))
+    def rank_chunk(start):
+        values = rates[start:start + chunk_size]
+        valid = np.isfinite(values)
+        scores = np.zeros(len(values), dtype=np.int32)
+        if valid.any():
+            left = np.searchsorted(sorted_rates, values[valid], side="left")
+            right = np.searchsorted(sorted_rates, values[valid], side="right")
+            midrank = valid_count - right + (right - left + 1) / 2
+            scores[valid] = np.rint(SCORE_SCALE * np.power(midrank, -alpha)).astype(np.int32)
+        return start, scores
+    workers = min(4, os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for batch in tqdm(range(0, count, chunk_size * workers), desc="Ranking", ascii=True):
+            starts = range(batch, min(batch + chunk_size * workers, count), chunk_size)
+            for start, scores in executor.map(rank_chunk, starts):
+                output[start:start + len(scores)] = scores
+    output.flush()
+    del output, sorted_rates
+    sorted_path.unlink()
+
+# Shared block selection and optional dogfish Borzoi CAGE
 def calculate_block_scores(models, run, sequence, start, stop, device, cache):
+    if "multiscale" in run:
+        return calculate_multiscale_block(models, run, sequence, start, stop, device)
     if "cnn" in run and "dnabert" not in run:
         scores = calculate_occurrence_block(models, sequence, start, stop)
     elif run["species"] == "octopus":
@@ -1127,13 +1380,16 @@ def calculate_block_scores(models, run, sequence, start, stop, device, cache):
 
 # Prediction output and resume cache
 def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=False):
-    device = next(models["cnn" if "cnn" in models else "puffin"].parameters()).device
+    model_key = "multiscale" if "multiscale" in models else "cnn" if "cnn" in models else "puffin"
+    device = next(models[model_key].parameters()).device
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cache = output_path.with_suffix(".blocks")
     cache.mkdir(exist_ok=True)
     identity = {"run": run, "rows": rows,
                 "code": hashlib.sha256(open(__file__, "rb").read()).hexdigest(),
                 "sequences": {c: hashlib.sha256(sequences[c]).hexdigest() for c in {r[0] for r in rows}}}
+    if "multiscale" in run:
+        identity["device"] = str(device)
     if run.get("borzoi"):
         identity["borzoi"] = BORZOI_HASHES
         identity["cage_targets"] = BORZOI_TARGETS_SHA256
@@ -1148,21 +1404,24 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
     if not ignore_script_hash or not stamp.exists():
         stamp.write_text(identity)
     count = sum(b - a for _, a, b, _ in rows)
-    partial = output_path.with_suffix(".partial.npy")
-    output = np.lib.format.open_memmap(partial, mode="w+", dtype=np.int32, shape=(count,))
+    rank_power = run.get("rank_power")
+    partial = output_path.with_suffix(".rates.npy" if rank_power else ".partial.npy")
+    output = np.lib.format.open_memmap(partial, mode="w+", dtype=np.float32 if rank_power else np.int32,
+                                       shape=(count,))
+    block_size = MULTISCALE_STRIDE if "multiscale" in run else PROFILE_BLOCK
     blocks = {}
     offset = 0
     for chrom, start, stop, strand in rows:
         if strand not in ("+", "-") or not 0 <= start < stop <= len(sequences[chrom]):
             raise ValueError(f"invalid template interval: {chrom}:{start}-{stop}:{strand}")
-        for a in range(start // PROFILE_BLOCK * PROFILE_BLOCK, stop, PROFILE_BLOCK):
-            lo, hi = max(start, a), min(stop, a + PROFILE_BLOCK)
+        for a in range(start // block_size * block_size, stop, block_size):
+            lo, hi = max(start, a), min(stop, a + block_size)
             blocks.setdefault((chrom, a), []).append((offset, int(strand == "-"), lo - a, hi - a))
             offset += hi - lo
     items = list(blocks.items())
     for first in tqdm(range(0, len(items), 10), desc="Predicting", ascii=True):
         group = items[first:first + 10]
-        lengths = [min(a + PROFILE_BLOCK, len(sequences[chrom])) - a for (chrom, a), _ in group]
+        lengths = [min(a + block_size, len(sequences[chrom])) - a for (chrom, a), _ in group]
         path = cache / f"{first}-{first + len(group) - 1}.npy"
         if path.exists():
             packed = np.load(path, allow_pickle=False)
@@ -1194,7 +1453,13 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
             torch.mps.empty_cache()
     output.flush()
     del output
-    partial.replace(output_path)
+    if rank_power:
+        finished = output_path.with_suffix(".partial.npy")
+        write_rank_power_scores(partial, finished, rank_power)
+        finished.replace(output_path)
+        partial.unlink()
+    else:
+        partial.replace(output_path)
     return count
 
 def predict_chunk_scores(sequence, start, stop, model, probe, assembly, selected=None):
@@ -1249,7 +1514,13 @@ def write_puffin(sequences, rows, model, probe, assembly, output_path):
 
 # Model loading for the current species run
 def load_run_models(run, assembly, device):
-    if "dnabert" in run:
+    if "multiscale" in run:
+        path = PROJECT_DIR / "data/checkpoints" / run["multiscale"]
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        model = MultiScaleCNN()
+        model.load_state_dict(saved["state_dict"], strict=True)
+        models = {"multiscale": model.to(device).eval(), "table": calculate_multiscale_code_table(device)}
+    elif "dnabert" in run:
         models = load_fusion(run, assembly, device)
     elif "cnn" in run:
         checkpoint = PROJECT_DIR / "data/checkpoints" / run["cnn"]
@@ -1278,14 +1549,16 @@ def run_model(dataset, output_path, ignore_script_hash=False):
     run = PROFILE_RUNS.get(assembly)
     participants = dataset / "for_participants"
     print(f"Loading {assembly} genome...", flush=True)
-    sequences = load_fasta(dataset / "genome" / "genome.fa.gz")
+    sequences = load_fasta(dataset / "genome" / "genome.fa.gz", preserve_case=bool(run and "multiscale" in run))
     print(f"Loaded {assembly} genome: {len(sequences):,} sequences.", flush=True)
     if run:
         rows = list(read_bed_rows(participants / "template.test.bed.gz"))
         train = {c for c, a, b, s in read_bed_rows(participants / "template.train.bed.gz")}
         if train & {c for c, a, b, s in rows}:
             raise ValueError("training and test contigs overlap")
-        device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
+        device = (calculate_multiscale_device() if "multiscale" in run else
+                  "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
+        print(f"{assembly}: Using {device}.", flush=True)
         prepare_checkpoints(run, assembly, sequences, participants, device)
         models = load_run_models(run, assembly, device)
         if ignore_script_hash:

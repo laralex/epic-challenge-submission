@@ -175,11 +175,18 @@ def prepare_data(argv=None):
         with requests.Session() as session:
             for source in SOURCES:
                 name, size, _ = source
+                assembly = Path(name).stem
+                dataset = data_root / "extracted" / assembly
+                if check_dataset(dataset):
+                    print(f"verified: {dataset}")
+                    continue
+                if dataset.exists():
+                    raise ValueError(f"incomplete extracted dataset: {dataset}")
                 destination = downloads / name
                 print(f"{name}: {size:,} bytes")
                 download_file(source, destination, session)
                 print(f"verified: {destination}")
-                get_dataset(data_root, Path(name).stem)
+                get_dataset(data_root, assembly)
             prepare_models(data_root, session)
     except (OSError, requests.RequestException, RuntimeError, tarfile.TarError, ValueError) as error:
         print_error(error)
