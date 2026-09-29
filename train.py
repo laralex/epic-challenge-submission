@@ -31,6 +31,7 @@ OF THE USE OF THIS SOFTWARE OR ANY OF ITS ACCOMPANYING DOCUMENTATION, EVEN IF AD
 DAMAGE.
 """
 
+import copy
 import csv
 from concurrent.futures import ThreadPoolExecutor
 import gzip
@@ -121,7 +122,7 @@ class Puffin(nn.Module):
 def encode_window(sequence, start, stop):
     encoded = np.zeros((1, BASE_COUNT, stop - start), dtype=np.float32)
     left, right = max(0, start), min(len(sequence), stop)
-    bases = sequence[left:right]
+    bases = calculate_plain_bases(sequence[left:right])
     valid = bases < BASE_COUNT
     encoded[0, bases[valid], np.flatnonzero(valid) + left - start] = 1
     return torch.from_numpy(encoded)
@@ -202,6 +203,9 @@ def encode_case_sequence(sequence):
         lookup[bases[0]] = code
         lookup[bases[1]] = code + 4
     return lookup[np.frombuffer(sequence, dtype=np.uint8)]
+
+def calculate_plain_bases(sequence):
+    return np.where(sequence < 8, sequence % BASE_COUNT, UNKNOWN_BASE).astype(np.uint8)
 
 def encode_sequence(sequence):
     byte_values = 256  # FASTA input is read as raw bytes before base lookup.
@@ -558,7 +562,7 @@ def encode_profile_examples(sequences, chroms, positions, strands, radius):
         sequence = sequences[str(chrom)]
         start, stop = int(position) - radius, int(position) + radius + 1
         left, right = max(0, start), min(len(sequence), stop)
-        bases = sequence[left:right]
+        bases = calculate_plain_bases(sequence[left:right])
         valid = bases < BASE_COUNT
         encoded[index, bases[valid], np.flatnonzero(valid) + left - start] = 1
         if reverse:
@@ -593,7 +597,8 @@ def calculate_checkpoint_recipe(name):
               "train": train}
     if name == PROFILE_RUNS[assembly].get("multiscale"):
         recipe.update(batch_size=4, length=MULTISCALE_LENGTH, crop=MULTISCALE_CROP,
-                      minimum_steps=24000 if assembly == "ilPloInte3.2" else 12000,
+                      minimum_steps=(64000 if assembly in ("Ofas_2.0", "sSquSuc5.hap2") else
+                                     24000 if assembly == "ilPloInte3.2" else 12000),
                       learning_rate=0.002, weight_decay=0.01)
     elif name == PROFILE_RUNS[assembly].get("dnabert"):
         # Divide the shared sample budget across all training contigs; cap small assemblies at 500 per contig.
@@ -670,6 +675,16 @@ def calculate_multiscale_device():
         if device == "mps":
             torch.mps.empty_cache()
     return min(times, key=times.get)
+
+def calculate_multiscale_device_drift(model, table, sequence):
+    codes, _, _ = calculate_multiscale_window(sequence, None, None, 0)
+    cpu_model = copy.deepcopy(model).to("cpu").eval()
+    cpu_x = calculate_multiscale_code_table("cpu")[torch.from_numpy(codes).long()].T[None]
+    x = table[torch.from_numpy(codes).to(next(model.parameters()).device).long()].T[None]
+    with torch.inference_mode():
+        cpu = cpu_model(torch.cat((cpu_x, reverse_complement_multiscale(cpu_x))))
+        accelerated = model(torch.cat((x, reverse_complement_multiscale(x))))
+    return float((cpu - accelerated.float().cpu()).abs().max())
 
 def calculate_multiscale_training_blocks(rows, sequences, masks, stride=MULTISCALE_STRIDE):
     blocks = {}
@@ -971,7 +986,7 @@ def calculate_profile_scores(model, sequence, start, stop, strength_model=None, 
     radius = model.radius
     encoded = np.zeros((1, BASE_COUNT, stop - start + 2 * radius), dtype=np.float32)
     left, right = max(0, start - radius), min(len(sequence), stop + radius)
-    bases = sequence[left:right]
+    bases = calculate_plain_bases(sequence[left:right])
     valid = bases < BASE_COUNT
     encoded[0, bases[valid], np.flatnonzero(valid) + left - (start - radius)] = 1
     x = torch.from_numpy(encoded).to(next(model.parameters()).device)
@@ -1039,7 +1054,7 @@ def predict_cage(model, indices, sequence, start, stop, cache):
             left = a - left_context
             encoded = np.zeros((1, BASE_COUNT, input_span), dtype=np.float32)
             lo, hi = max(0, left), min(len(sequence), left + input_span)
-            bases = sequence[lo:hi]
+            bases = calculate_plain_bases(sequence[lo:hi])
             valid = bases < BASE_COUNT
             encoded[0, bases[valid], np.flatnonzero(valid) + lo - left] = 1
             x = torch.from_numpy(encoded).to(device)
@@ -1068,7 +1083,8 @@ def calculate_dnabert_records(tokenizer, sequences, samples):
         for radius in context_radii:
             start, stop = int(position) - radius, int(position) + radius + 1
             left, right = max(0, start), min(len(sequence), stop)
-            bases = np.minimum(sequence[left:right], BASE_COUNT).tobytes().translate(BASE_TRANSLATION)
+            bases = np.minimum(calculate_plain_bases(sequence[left:right]), BASE_COUNT)
+            bases = bases.tobytes().translate(BASE_TRANSLATION)
             text = "N" * (left - start) + bases.decode() + "N" * (stop - right)
             if reverse:
                 text = text.translate(str.maketrans("ACGTN", "TGCAN"))[::-1]
@@ -1200,7 +1216,8 @@ def predict_dnabert(model, tokenizer, sequence, start, stop, device):
         windows = []
         for strand, a, b in batch:
             left, right = max(0, a - DNABERT_BLOCK), min(len(sequence), b + DNABERT_BLOCK)
-            bases = np.minimum(sequence[left:right], BASE_COUNT).tobytes().translate(BASE_TRANSLATION)
+            bases = np.minimum(calculate_plain_bases(sequence[left:right]), BASE_COUNT)
+            bases = bases.tobytes().translate(BASE_TRANSLATION)
             text = "N" * (left - a + DNABERT_BLOCK) + bases.decode() + "N" * (b + DNABERT_BLOCK - right)
             windows.append(text.translate(str.maketrans("ACGTN", "TGCAN"))[::-1] if strand else text)
         tokens = tokenizer(windows, padding="max_length", truncation=True, max_length=DNABERT_TOKEN_LIMIT,
@@ -1261,6 +1278,9 @@ def calculate_dogfish_fusion(cnn, bert, puffin):
     strength = np.divide(joint, occurrence, out=np.zeros_like(joint), where=occurrence > 0)
     cross = quantize_scores(np.sqrt(quantize_scores(cnn[0]) * occurrence) * np.clip(strength, 0, 1))
     return np.sqrt(puffin * cross)
+
+def calculate_dogfish_blend(fusion, direct):
+    return np.rint(np.sqrt(fusion.astype(np.float64) * direct)).astype(np.int32)
 
 def calculate_fusion(cnn, bert, species, puffin=None, balanced=None):
     missing = np.isnan(bert[0])
@@ -1361,7 +1381,7 @@ def write_rank_power_scores(source, output_path, alpha, chunk_size=1_000_000):
 
 # Shared block selection and optional dogfish Borzoi CAGE
 def calculate_block_scores(models, run, sequence, start, stop, device, cache):
-    if "multiscale" in run:
+    if "multiscale" in run and run["species"] != "dogfish":
         return calculate_multiscale_block(models, run, sequence, start, stop, device)
     if "cnn" in run and "dnabert" not in run:
         scores = calculate_occurrence_block(models, sequence, start, stop)
@@ -1376,6 +1396,8 @@ def calculate_block_scores(models, run, sequence, start, stop, device, cache):
     if run.get("borzoi"):
         activity = predict_cage(*models["borzoi"], sequence, start, stop, cache)
         scores = np.rint(np.sqrt(scores / SCORE_SCALE * activity) * SCORE_SCALE).astype(np.int32)
+    if run["species"] == "dogfish" and "multiscale" in run:
+        scores = calculate_dogfish_blend(scores, calculate_multiscale_block(models, run, sequence, start, stop, device))
     return scores
 
 # Prediction output and resume cache
@@ -1520,6 +1542,8 @@ def load_run_models(run, assembly, device):
         model = MultiScaleCNN()
         model.load_state_dict(saved["state_dict"], strict=True)
         models = {"multiscale": model.to(device).eval(), "table": calculate_multiscale_code_table(device)}
+        if "dnabert" in run:
+            models.update(load_fusion(run, assembly, device))
     elif "dnabert" in run:
         models = load_fusion(run, assembly, device)
     elif "cnn" in run:
@@ -1556,11 +1580,16 @@ def run_model(dataset, output_path, ignore_script_hash=False):
         train = {c for c, a, b, s in read_bed_rows(participants / "template.train.bed.gz")}
         if train & {c for c, a, b, s in rows}:
             raise ValueError("training and test contigs overlap")
-        device = (calculate_multiscale_device() if "multiscale" in run else
+        device = (calculate_multiscale_device() if "multiscale" in run and "dnabert" not in run else
                   "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
         print(f"{assembly}: Using {device}.", flush=True)
         prepare_checkpoints(run, assembly, sequences, participants, device)
         models = load_run_models(run, assembly, device)
+        if run["species"] == "dogfish" and device == "mps":
+            drift = calculate_multiscale_device_drift(models["multiscale"], models["table"], sequences[rows[0][0]])
+            if drift > 0.0002:
+                raise ValueError(f"dogfish multiscale CPU/MPS log-rate drift: {drift}")
+            print(f"{assembly}: Multiscale CPU/MPS log-rate drift {drift:.6f}.", flush=True)
         if ignore_script_hash:
             return write_fusion(sequences, rows, models, run, output_path, True)
         return write_fusion(sequences, rows, models, run, output_path)

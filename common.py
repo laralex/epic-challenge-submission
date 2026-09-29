@@ -15,15 +15,14 @@ PROFILE_RUNS = {
     },
     "Ofas_2.0": {
         "species": "bug",
-        "version": 4,
-        "multiscale": "bug-v4-multiscale.pt",
-        "rank_power": 0.6,
+        "version": 5,
+        "multiscale": "bug-v5-multiscale.pt",
     },
     "cgigas_uk_roslin_v1": {
         "species": "oyster",
-        "version": 2,
-        "multiscale": "oyster-v2-multiscale.pt",
-        "rank_power": 0.5,
+        "version": 3,
+        "multiscale": "oyster-v3-multiscale.pt",
+        "rank_power": 0.6,
     },
     "ilPloInte3.2": {
         "species": "moth",
@@ -33,10 +32,11 @@ PROFILE_RUNS = {
     },
     "sSquSuc5.hap2": {
         "species": "dogfish",
-        "version": 5,
+        "version": 6,
         "borzoi": True,
-        "cnn": "dogfish-v5-main.pt",
-        "dnabert": "dogfish-v5-encoder.pt",
+        "cnn": "dogfish-v6-main.pt",
+        "dnabert": "dogfish-v6-encoder.pt",
+        "multiscale": "dogfish-v6-multiscale.pt",
     },
 }
 
