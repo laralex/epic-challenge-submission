@@ -15,8 +15,10 @@ PROFILE_RUNS = {
     },
     "Ofas_2.0": {
         "species": "bug",
-        "version": 5,
-        "multiscale": "bug-v5-multiscale.pt",
+        "version": 6,
+        "multiscale": "bug-v6-multiscale.pt",
+        "inference_length": 16384,
+        "inference_crop": 6144,
     },
     "cgigas_uk_roslin_v1": {
         "species": "oyster",

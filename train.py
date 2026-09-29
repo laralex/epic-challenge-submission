@@ -531,11 +531,11 @@ def calculate_multiscale_code_table(device):
 def reverse_complement_multiscale(encoded):
     return encoded[:, [3, 2, 1, 0, 4, 5], :].flip(-1)
 
-def calculate_multiscale_window(sequence, counts, mask, start):
-    codes = np.full(MULTISCALE_LENGTH, 8, dtype=np.uint8)
-    targets = np.zeros((2, MULTISCALE_LENGTH), dtype=np.float32)
-    valid = np.zeros((2, MULTISCALE_LENGTH), dtype=np.bool_)
-    left, right = max(start, 0), min(start + MULTISCALE_LENGTH, len(sequence))
+def calculate_multiscale_window(sequence, counts, mask, start, length=MULTISCALE_LENGTH):
+    codes = np.full(length, 8, dtype=np.uint8)
+    targets = np.zeros((2, length), dtype=np.float32)
+    valid = np.zeros((2, length), dtype=np.bool_)
+    left, right = max(start, 0), min(start + length, len(sequence))
     if right > left:
         dest = slice(left - start, right - start)
         codes[dest] = sequence[left:right]
@@ -654,13 +654,13 @@ def save_checkpoint(path, model, recipe):
         metadata.replace(path.with_suffix(".json"))
         temporary_path.replace(path)
 
-def calculate_multiscale_device():
+def calculate_multiscale_device(length=MULTISCALE_LENGTH):
     if not torch.backends.mps.is_available():
         return "cuda" if torch.cuda.is_available() else "cpu"
     times = {}
     for device in ("cpu", "mps"):
         model = MultiScaleCNN().to(device).eval()
-        x = torch.zeros(4, 6, MULTISCALE_LENGTH, device=device)
+        x = torch.zeros(4, 6, length, device=device)
         with torch.inference_mode():
             for _ in range(2):
                 model(x)
@@ -676,8 +676,8 @@ def calculate_multiscale_device():
             torch.mps.empty_cache()
     return min(times, key=times.get)
 
-def calculate_multiscale_device_drift(model, table, sequence):
-    codes, _, _ = calculate_multiscale_window(sequence, None, None, 0)
+def calculate_multiscale_device_drift(model, table, sequence, length=MULTISCALE_LENGTH):
+    codes, _, _ = calculate_multiscale_window(sequence, None, None, 0, length)
     cpu_model = copy.deepcopy(model).to("cpu").eval()
     cpu_x = calculate_multiscale_code_table("cpu")[torch.from_numpy(codes).long()].T[None]
     x = table[torch.from_numpy(codes).to(next(model.parameters()).device).long()].T[None]
@@ -1330,12 +1330,14 @@ def calculate_dogfish_block(models, sequence, start, stop, device):
 
 @torch.inference_mode()
 def calculate_multiscale_block(models, run, sequence, start, stop, device):
-    codes, _, _ = calculate_multiscale_window(sequence, None, None, start - MULTISCALE_CROP)
+    length = run.get("inference_length", MULTISCALE_LENGTH)
+    crop = run.get("inference_crop", MULTISCALE_CROP)
+    codes, _, _ = calculate_multiscale_window(sequence, None, None, start - crop, length)
     x = models["table"][torch.from_numpy(codes).to(device).long()].T[None]
     model = models["multiscale"]
-    plus = model(x)[0, MULTISCALE_CROP:MULTISCALE_CROP + stop - start].float().cpu().numpy()
+    plus = model(x)[0, crop:crop + stop - start].float().cpu().numpy()
     minus = model(reverse_complement_multiscale(x))[0].flip(-1)[
-        MULTISCALE_CROP:MULTISCALE_CROP + stop - start].float().cpu().numpy()
+        crop:crop + stop - start].float().cpu().numpy()
     values = np.stack((plus, minus))
     unknown = sequence[start:stop] == 8
     if not np.isfinite(values[:, ~unknown]).all():
@@ -1430,7 +1432,8 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
     partial = output_path.with_suffix(".rates.npy" if rank_power else ".partial.npy")
     output = np.lib.format.open_memmap(partial, mode="w+", dtype=np.float32 if rank_power else np.int32,
                                        shape=(count,))
-    block_size = MULTISCALE_STRIDE if "multiscale" in run else PROFILE_BLOCK
+    block_size = (run.get("inference_length", MULTISCALE_LENGTH) - 2 * run.get("inference_crop", MULTISCALE_CROP)
+                  if "multiscale" in run else PROFILE_BLOCK)
     blocks = {}
     offset = 0
     for chrom, start, stop, strand in rows:
@@ -1580,15 +1583,17 @@ def run_model(dataset, output_path, ignore_script_hash=False):
         train = {c for c, a, b, s in read_bed_rows(participants / "template.train.bed.gz")}
         if train & {c for c, a, b, s in rows}:
             raise ValueError("training and test contigs overlap")
-        device = (calculate_multiscale_device() if "multiscale" in run and "dnabert" not in run else
+        device = (calculate_multiscale_device(run.get("inference_length", MULTISCALE_LENGTH))
+                  if "multiscale" in run and "dnabert" not in run else
                   "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
         print(f"{assembly}: Using {device}.", flush=True)
         prepare_checkpoints(run, assembly, sequences, participants, device)
         models = load_run_models(run, assembly, device)
-        if run["species"] == "dogfish" and device == "mps":
-            drift = calculate_multiscale_device_drift(models["multiscale"], models["table"], sequences[rows[0][0]])
+        if run["species"] in ("bug", "dogfish") and device == "mps":
+            drift = calculate_multiscale_device_drift(models["multiscale"], models["table"],
+                                                      sequences[rows[0][0]], run.get("inference_length", MULTISCALE_LENGTH))
             if drift > 0.0002:
-                raise ValueError(f"dogfish multiscale CPU/MPS log-rate drift: {drift}")
+                raise ValueError(f"multiscale CPU/MPS log-rate drift: {drift}")
             print(f"{assembly}: Multiscale CPU/MPS log-rate drift {drift:.6f}.", flush=True)
         if ignore_script_hash:
             return write_fusion(sequences, rows, models, run, output_path, True)
