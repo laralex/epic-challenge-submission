@@ -22,14 +22,17 @@ PROFILE_RUNS = {
     },
     "cgigas_uk_roslin_v1": {
         "species": "oyster",
-        "version": 3,
-        "multiscale": "oyster-v3-multiscale.pt",
+        "version": 4,
+        "multiscale": "oyster-v4-multiscale.pt",
+        "profile": "oyster-v4-hierarchical-profile.pt",
         "rank_power": 0.6,
     },
     "ilPloInte3.2": {
         "species": "moth",
-        "version": 8,
-        "multiscale": "moth-v8-multiscale.pt",
+        "version": 12,
+        "multiscale": "moth-v12-multiscale.pt",
+        "profile": "moth-v12-hierarchical-profile.pt",
+        "regional_tree": "moth-v12-hierarchical-regional-tree.joblib",
         "rank_power": 0.6,
     },
     "sSquSuc5.hap2": {

@@ -75,11 +75,11 @@ def build_species_submission(data_root, assembly, position=None, workers=WORKERS
     species = run["species"].title()
     predictions_path = data_root / "predictions" / f"{run_tag}.{assembly}.predictions.npy"
     if not predictions_path.is_file():
-        print_error(f"missing prediction file: {predictions_path}; skipping {assembly}")
+        print_error(f"missing prediction file: {predictions_path}; skipping {species}")
         return None
-    tqdm.write(f"{assembly}: Loading {species} predictions...")
-    output_path = data_root / "submissions" / f"{run_tag}.{species}.{assembly}.predictions.txt.gz"
-    tqdm.write(f"{assembly}: Writing submission archive...")
+    tqdm.write(f"{species}: Loading predictions...")
+    output_path = data_root / "submissions" / f"{run_tag}.{assembly}.predictions.txt.gz"
+    tqdm.write(f"{species}: Writing submission archive...")
     temporary = output_path.with_name(f".{output_path.name}.tmp")
     try:
         for error in (None, *ERROR_STEPS):
@@ -87,7 +87,7 @@ def build_species_submission(data_root, assembly, position=None, workers=WORKERS
                                           exact=error is None, max_relative_error_ppm=error or 0, workers=workers)
             size = temporary.stat().st_size
             precision = "exact" if error is None else f"{error} ppm"
-            tqdm.write(f"{assembly}: {size} bytes at {precision} precision, gzip 9")
+            tqdm.write(f"{species}: {size} bytes at {precision} precision, gzip 9")
             if size < MAX_SUBMISSION_SIZE:
                 temporary.replace(output_path)
                 break
@@ -95,7 +95,7 @@ def build_species_submission(data_root, assembly, position=None, workers=WORKERS
             raise ValueError(f"submission exceeds size limit: {output_path}")
     finally:
         temporary.unlink(missing_ok=True)
-    tqdm.write(f"{assembly}: Submission archive complete.")
+    tqdm.write(f"{species}: Submission archive complete.")
     return assembly, line_count, output_path
 
 def build_submission(data_root, assemblies=tuple(PROFILE_RUNS)):
@@ -112,7 +112,7 @@ def build_submission(data_root, assemblies=tuple(PROFILE_RUNS)):
         if result is None:
             continue
         assembly, line_count, output_path = result
-        print(f"{assembly}\t{line_count}\t{output_path}\n")
+        print(f"{PROFILE_RUNS[assembly]['species'].title()}\t{line_count}\t{output_path}\n")
 
 def generate_submission(argv=None):
     argv = sys.argv[1:] if argv is None else argv

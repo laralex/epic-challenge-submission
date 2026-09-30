@@ -16,7 +16,7 @@ uv run train.py      # train missing models, predict
 uv run submission.py # generate EPIC submission archives
 ```
 
-`train.py` and `submission.py` accept species names:
+`train.py` and `submission.py` accept species names, to train only 1 species:
 ```
 uv run train.py moth
 ```
