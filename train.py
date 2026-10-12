@@ -291,9 +291,8 @@ class MultiScaleResidualBlock(nn.Module):
         return F.gelu(x + self.second_norm(self.second(F.gelu(self.first_norm(self.first(x))))))
 
 class MultiScaleCNN(nn.Module):
-    def __init__(self):
+    def __init__(self, local_channels=64, tower=(96, 128, 160, 192)):
         super().__init__()
-        local_channels = 64
         self.stem = nn.Sequential(nn.Conv1d(6, local_channels, 11, padding=5),
                                   nn.BatchNorm1d(local_channels), nn.GELU())
         self.local = nn.Sequential(MultiScaleResidualBlock(local_channels, 1),
@@ -302,7 +301,7 @@ class MultiScaleCNN(nn.Module):
         self.blocks = nn.ModuleList()
         self.up = nn.ModuleList()
         previous = local_channels
-        for channels in (96, 128, 160, 192):
+        for channels in tower:
             self.down.append(nn.Sequential(nn.Conv1d(previous, channels, 9, stride=4, padding=4),
                                            nn.BatchNorm1d(channels), nn.GELU()))
             self.blocks.append(nn.Sequential(MultiScaleResidualBlock(channels, 1),
@@ -322,11 +321,60 @@ class MultiScaleCNN(nn.Module):
             fused = fused + F.interpolate(up(hidden), size=length, mode="linear", align_corners=False)
         return self.head(fused).squeeze(1)
 
-class ProfileCoverageCNN(MultiScaleCNN):
+class RegionalAttentionBlock(nn.Module):
+    def __init__(self, channels, dilation):
+        super().__init__()
+        self.depthwise = nn.Conv1d(channels, channels, 3, padding=dilation, dilation=dilation, groups=channels)
+        self.pointwise = nn.Conv1d(channels, channels, 1)
+        self.norm = nn.GroupNorm(8, channels)
+    def forward(self, x):
+        return F.gelu(x + self.norm(self.pointwise(self.depthwise(x))))
+
+class SinusoidalAttentionCNN(nn.Module):
     def __init__(self):
         super().__init__()
+        self.local = MultiScaleCNN()
+        self.regional = nn.Sequential(nn.Conv1d(6, 32, 15, stride=16, padding=7), nn.GroupNorm(8, 32), nn.GELU(),
+                                      nn.Conv1d(32, 64, 9, stride=4, padding=4), nn.GroupNorm(8, 64), nn.GELU(),
+                                      nn.Conv1d(64, 96, 9, stride=4, padding=4), nn.GroupNorm(8, 96), nn.GELU(),
+                                      nn.Conv1d(96, 96, 9, padding=4), nn.GroupNorm(8, 96), nn.GELU(),
+                                      *(RegionalAttentionBlock(96, d) for d in (1, 2, 4, 8, 16, 32, 64, 128)))
+        self.context = nn.Conv1d(96, 128, 1)
+        nn.init.zeros_(self.context.weight)
+        nn.init.zeros_(self.context.bias)
+        self.query = nn.Conv1d(64, 96, 1)
+        self.attention = nn.MultiheadAttention(96, 4, batch_first=True)
+        self.normalization = nn.LayerNorm(96)
+        self.register_buffer("key_position", calculate_center_positions(512))
+        self.register_buffer("query_position", calculate_center_positions(32))
+    def forward(self, local, broad):
+        hidden = self.local.local(self.local.stem(local))
+        fused = hidden
+        for down, blocks, up in zip(self.local.down, self.local.blocks, self.local.up):
+            hidden = blocks(down(hidden))
+            fused = fused + F.interpolate(up(hidden), size=8192, mode="linear", align_corners=False)
+        keys = self.regional(broad).transpose(1, 2) + self.key_position
+        queries = self.query(F.avg_pool1d(fused, 256, stride=256)).transpose(1, 2) + self.query_position
+        known = F.avg_pool1d(broad[:, :4].sum(1, keepdim=True), 256, stride=256)[:, 0] > 0
+        known[:, 240:272] = True
+        retrieved, _ = self.attention(queries, keys, keys, key_padding_mask=~known, need_weights=False)
+        center = self.normalization(retrieved + keys[:, 240:272]).transpose(1, 2)
+        scale, shift = self.context(F.interpolate(center, size=8192, mode="linear", align_corners=False)).chunk(2, 1)
+        return self.local.head(fused * (1 + scale.tanh()) + shift)[:, 0, 512:-512]
+
+def calculate_center_positions(tokens):
+    offsets = torch.arange(tokens, dtype=torch.float32) - (tokens - 1) / 2
+    angles = offsets[:, None] * 10000 ** (-torch.arange(0, 96, 2, dtype=torch.float32) / 96)
+    values = torch.empty(1, tokens, 96)
+    values[0, :, 0::2], values[0, :, 1::2] = angles.sin(), angles.cos()
+    return values
+
+class ProfileCoverageCNN(MultiScaleCNN):
+    def __init__(self, local_channels=64, tower=(96, 128, 160, 192)):
+        super().__init__(local_channels, tower)
         self.crop = MULTISCALE_CROP
-        self.coverage = nn.Sequential(nn.Linear(129, 64), nn.GELU(), nn.Linear(64, 1))
+        self.coverage = nn.Sequential(nn.Linear(2 * local_channels + 1, local_channels), nn.GELU(),
+                                      nn.Linear(local_channels, 1))
         nn.init.zeros_(self.coverage[-1].weight)
         nn.init.zeros_(self.coverage[-1].bias)
     def encode(self, x):
@@ -426,7 +474,10 @@ def calculate_hierarchical_profile_loss(log_rate, log_total, bin_log_total, coun
     bin_coverage = F.smooth_l1_loss(F.softplus(bin_log_total[observed]), torch.log1p(bin_counts[observed]))
     return profile + 0.5477659726 * bin_profile + 1.2437190791 * bin_coverage
 
-def create_multiscale_model(profile):
+def create_multiscale_model(profile, wide=False):
+    if wide:
+        return (ProfileCoverageCNN(128, (192, 256, 320, 384)) if profile else
+                MultiScaleCNN(128, (192, 256, 320, 384)))
     return HierarchicalProfileCNN() if profile else MultiScaleCNN()
 
 def calculate_multiscale_code_table(device):
@@ -504,15 +555,24 @@ def calculate_checkpoint_recipe(name):
             raise ValueError("training and test contigs overlap or training is empty")
     recipe = {"version": PROFILE_RUNS[assembly]["version"], "checkpoint": name, "seed": 0, "epochs": 1,
               "train": train}
-    if name in (PROFILE_RUNS[assembly].get("multiscale"), PROFILE_RUNS[assembly].get("profile")):
+    if name in (PROFILE_RUNS[assembly].get("multiscale"), PROFILE_RUNS[assembly].get("profile"),
+                PROFILE_RUNS[assembly].get("wide_multiscale"), PROFILE_RUNS[assembly].get("wide_profile"),
+                PROFILE_RUNS[assembly].get("attention")):
         recipe.update(batch_size=4, length=MULTISCALE_LENGTH, crop=MULTISCALE_CROP,
-                      minimum_steps=(24000 if name == PROFILE_RUNS[assembly].get("profile") else
+                      minimum_steps=(24000 if name in (PROFILE_RUNS[assembly].get("profile"),
+                                                        PROFILE_RUNS[assembly].get("wide_profile"),
+                                                        PROFILE_RUNS[assembly].get("wide_multiscale")) else
                                      64000 if assembly in ("Ofas_2.0", "sSquSuc5.hap2") else
                                      24000 if assembly == "ilPloInte3.2" else 12000),
                       learning_rate=0.002, weight_decay=0.01)
-        if name == PROFILE_RUNS[assembly].get("profile"):
+        if name in (PROFILE_RUNS[assembly].get("profile"), PROFILE_RUNS[assembly].get("wide_profile")):
+            parent = "wide_multiscale" if name == PROFILE_RUNS[assembly].get("wide_profile") else "multiscale"
             recipe["parent"] = verify_checkpoint(PROJECT_DIR / "data/checkpoints" /
-                                                 PROFILE_RUNS[assembly]["multiscale"])
+                                                 PROFILE_RUNS[assembly][parent])
+        if name == PROFILE_RUNS[assembly].get("attention"):
+            recipe.update(broad_length=131072, position_encoding="sinusoidal", minimum_steps=24000)
+        if name == PROFILE_RUNS[assembly].get("wide_profile"):
+            recipe["positive_jitter"] = 2048
     elif name == PROFILE_RUNS[assembly].get("dnabert"):
         # Divide the shared sample budget across all training contigs; cap small assemblies at 500 per contig.
         oyster_sample_budget = 1500
@@ -558,25 +618,30 @@ def save_checkpoint(path, model, recipe):
         metadata.replace(path.with_suffix(".json"))
         temporary_path.replace(path)
 
-def calculate_multiscale_device(length=MULTISCALE_LENGTH, profile=False):
+def calculate_multiscale_device(length=MULTISCALE_LENGTH, profile=False, wide=False, attention=False):
     if not torch.backends.mps.is_available():
         return "cuda" if torch.cuda.is_available() else "cpu"
     times = {}
     for device in ("cpu", "mps"):
-        model = create_multiscale_model(profile).to(device).eval()
+        model = (SinusoidalAttentionCNN() if attention else create_multiscale_model(profile, wide)).to(device).eval()
         x = torch.zeros(4, 6, length, device=device)
         mask = torch.ones(4, 2, length - 2 * MULTISCALE_CROP, dtype=torch.bool, device=device)
+        broad = None
+        if attention:
+            broad = calculate_multiscale_code_table(device)[torch.arange(131072, device=device) % 9].T[None]
+            broad = broad.repeat(4, 1, 1)
+            x = broad[:, :, 61440:69632]
         with torch.inference_mode():
             for _ in range(2):
-                model(x, mask) if profile else model(x)
+                model(x, broad) if attention else model(x, mask) if profile else model(x)
             if device == "mps":
                 torch.mps.synchronize()
             started = time.perf_counter()
-            model(x, mask) if profile else model(x)
+            model(x, broad) if attention else model(x, mask) if profile else model(x)
             if device == "mps":
                 torch.mps.synchronize()
         times[device] = time.perf_counter() - started
-        del model, x, mask
+        del model, x, mask, broad
         if device == "mps":
             torch.mps.empty_cache()
     return min(times, key=times.get)
@@ -628,20 +693,23 @@ def calculate_multiscale_loss(log_rate, counts, mask):
 
 def train_multiscale_checkpoint(path, sequences, participants, device):
     recipe = calculate_checkpoint_recipe(path.name)
-    profile = any(path.name == run.get("profile") for run in PROFILE_RUNS.values())
+    profile = any(path.name in (run.get("profile"), run.get("wide_profile")) for run in PROFILE_RUNS.values())
+    wide = any(path.name in (run.get("wide_multiscale"), run.get("wide_profile")) for run in PROFILE_RUNS.values())
+    attention = any(path.name == run.get("attention") for run in PROFILE_RUNS.values())
     counts, masks, blocks, positives = collect_multiscale_training_data(sequences, participants)
     rng = np.random.default_rng(recipe["seed"])
     rng.shuffle(blocks)
     recipe["steps"] = max(recipe["minimum_steps"], (len(blocks) + 1) // 2)
     recipe["device"] = str(device)
     torch.manual_seed(recipe["seed"])
-    model = create_multiscale_model(profile).to(device)
+    model = (SinusoidalAttentionCNN() if attention else create_multiscale_model(profile, wide)).to(device)
     if profile:
         parent = torch.load(path.with_name(recipe["parent"]), map_location="cpu", weights_only=True)
         loaded = model.load_state_dict(parent["state_dict"], strict=False)
-        if set(loaded.missing_keys) != {"coverage.0.weight", "coverage.0.bias", "coverage.2.weight",
-                                        "coverage.2.bias", "bin_head.0.weight", "bin_head.0.bias",
-                                        "bin_head.2.weight", "bin_head.2.bias"} or loaded.unexpected_keys:
+        missing = {"coverage.0.weight", "coverage.0.bias", "coverage.2.weight", "coverage.2.bias"}
+        if not wide:
+            missing.update({"bin_head.0.weight", "bin_head.0.bias", "bin_head.2.weight", "bin_head.2.bias"})
+        if set(loaded.missing_keys) != missing or loaded.unexpected_keys:
             raise ValueError("profile parent checkpoint differs")
     optimizer = torch.optim.AdamW(model.parameters(), lr=recipe["learning_rate"], weight_decay=recipe["weight_decay"])
     scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=recipe["learning_rate"],
@@ -663,19 +731,32 @@ def train_multiscale_checkpoint(path, sequences, participants, device):
     model.train()
     for step in tqdm(range(completed, recipe["steps"]), desc=f"{path.stem}", ascii=True):
         selected = [blocks[(step * 2 + index) % len(blocks)] for index in range(2)]
-        selected += [(chrom, max(0, position - MULTISCALE_STRIDE // 2))
+        selected += [(chrom, max(0, position - MULTISCALE_STRIDE // 2 +
+                                  (rng.integers(-2048, 2049) if "positive_jitter" in recipe else 0)))
                      for chrom, position in (positives[rng.integers(len(positives))] for _ in range(2))]
-        batch = [calculate_multiscale_window(sequences[chrom], counts[chrom], masks[chrom], start - MULTISCALE_CROP)
+        length = 131072 if attention else MULTISCALE_LENGTH
+        crop = (length - MULTISCALE_STRIDE) // 2
+        batch = [calculate_multiscale_window(sequences[chrom], counts[chrom], masks[chrom], start - crop, length)
                  for chrom, start in selected]
         codes, targets, valid = (np.stack([item[index] for item in batch]) for index in range(3))
         x = table[torch.from_numpy(codes).to(device).long()].permute(0, 2, 1)
         y = torch.from_numpy(targets).to(device)
         mask = torch.from_numpy(valid).to(device)
-        if profile:
+        if attention:
+            local = x[:, :, 61440:69632]
+            plus = model(local, x)
+            minus = model(reverse_complement_multiscale(local), reverse_complement_multiscale(x)).flip(-1)
+            loss = 0.5 * (calculate_multiscale_loss(plus, y[:, 0, crop:-crop], mask[:, 0, crop:-crop]) +
+                          calculate_multiscale_loss(minus, y[:, 1, crop:-crop], mask[:, 1, crop:-crop]))
+        elif profile:
             valid = mask[:, :, MULTISCALE_CROP:-MULTISCALE_CROP]
-            log_rate, log_total, bin_log_total = model(x, valid, return_bins=True)
             targets = y[:, :, MULTISCALE_CROP:-MULTISCALE_CROP] * valid
-            loss = calculate_hierarchical_profile_loss(log_rate, log_total, bin_log_total, targets, valid)
+            if wide:
+                log_rate, log_total = model(x, valid)
+                loss = calculate_profile_coverage_loss(log_rate, log_total, targets, valid)
+            else:
+                log_rate, log_total, bin_log_total = model(x, valid, return_bins=True)
+                loss = calculate_hierarchical_profile_loss(log_rate, log_total, bin_log_total, targets, valid)
         else:
             plus = model(x)[:, MULTISCALE_CROP:-MULTISCALE_CROP]
             minus = model(reverse_complement_multiscale(x)).flip(-1)[:, MULTISCALE_CROP:-MULTISCALE_CROP]
@@ -708,7 +789,8 @@ def train_multiscale_checkpoint(path, sequences, participants, device):
 def calculate_profile_tile(model, table, sequence, mask, start, device):
     valid = np.zeros((1, 2, MULTISCALE_STRIDE), dtype=np.bool_)
     size = min(MULTISCALE_STRIDE, len(sequence) - start)
-    valid[0, :, :size] = mask[:, start:start + size]
+    left, right = max(0, start), min(start + size, len(sequence))
+    valid[0, :, left - start:right - start] = mask[:, left:right]
     codes, _, _ = calculate_multiscale_window(sequence, None, None, start - MULTISCALE_CROP)
     x = table[torch.from_numpy(codes).to(device).long()].T[None]
     rate, total, summary = model(x, torch.from_numpy(valid).to(device), return_summary=True)
@@ -987,22 +1069,25 @@ def train_dnabert_checkpoint(path, assembly, sequences, device):
 
 def check_checkpoints(run):
     return all((PROJECT_DIR / "data/checkpoints" / run[key]).is_file()
-               for key in ("cnn", "dnabert", "multiscale", "profile", "regional_tree") if key in run)
+               for key in ("cnn", "dnabert", "multiscale", "profile", "regional_tree", "wide_multiscale",
+                           "wide_profile", "attention") if key in run)
 
 def prepare_checkpoints(run, assembly, sequences, participants, device):
-    for key in ("cnn", "dnabert", "multiscale", "profile"):
+    for key in ("cnn", "dnabert", "multiscale", "profile", "wide_multiscale", "wide_profile", "attention"):
         if key not in run:
             continue
         path = PROJECT_DIR / "data/checkpoints" / run[key]
         if not path.is_file():
-            print(f"Training missing {path.name} on {device}...", flush=True)
+            training_device = (calculate_multiscale_device(attention=True) if key == "attention" else
+                               calculate_multiscale_device(wide=True) if key == "wide_multiscale" else device)
+            print(f"Training missing {path.name} on {training_device}...", flush=True)
             torch.set_num_threads(4)
-            if key in ("multiscale", "profile"):
-                train_multiscale_checkpoint(path, sequences, participants, device)
+            if key in ("multiscale", "profile", "wide_multiscale", "wide_profile", "attention"):
+                train_multiscale_checkpoint(path, sequences, participants, training_device)
             elif key == "dnabert":
-                train_dnabert_checkpoint(path, assembly, sequences, device)
+                train_dnabert_checkpoint(path, assembly, sequences, training_device)
             else:
-                train_checkpoint(path, sequences, participants, device, run["species"].title())
+                train_checkpoint(path, sequences, participants, training_device, run["species"].title())
         verify_checkpoint(path)
     if "regional_tree" in run:
         path = PROJECT_DIR / "data/checkpoints" / run["regional_tree"]
@@ -1066,6 +1151,9 @@ def predict_dnabert(model, tokenizer, sequence, start, stop, device):
 def quantize_scores(values):
     return np.rint(np.clip(values, 0, 1) * SCORE_SCALE).astype(np.int32) / SCORE_SCALE
 
+def calculate_score_bins(values, step):
+    return np.rint(values / step).astype(np.int32) * step if step > 1 else values
+
 # Dogfish: Puffin, CNN, and DNABERT
 def calculate_dogfish_fusion(cnn, bert, puffin):
     missing = np.isnan(bert[0])
@@ -1094,19 +1182,26 @@ def calculate_multiscale_block(models, run, sequence, start, stop, device, mask=
             raise ValueError("profile requires the complete template mask")
         rate, total, summary = calculate_profile_tile(models["multiscale"], models["table"], sequence, mask,
                                                        start, device)
-        if not np.isfinite(rate[mask[:, start:stop]]).all():
+        observed = np.zeros((2, stop - start), dtype=np.bool_)
+        left, right = max(0, start), min(stop, len(sequence))
+        observed[:, left - start:right - start] = mask[:, left:right]
+        unknown = np.ones(stop - start, dtype=np.bool_)
+        unknown[left - start:right - start] = sequence[left:right] == 8
+        if not np.isfinite(rate[observed]).all():
             raise ValueError("non-finite profile prediction")
         adjusted = (calculate_adjusted_profile_rate(rate, total, summary,
                                                     models["regional_tree"].predict(summary[None])[0])
                     if "regional_tree" in models else rate)
         if run.get("rank_power"):
-            adjusted[~mask[:, start:stop]] = np.nan
-            adjusted[:, sequence[start:stop] == 8] = np.nan
+            adjusted[~observed] = np.nan
+            adjusted[:, unknown] = np.nan
             return adjusted
         scores = np.rint(SCORE_SCALE / (1 + np.exp(-np.clip(adjusted, -20, 15)))).astype(np.int32)
-        scores[~mask[:, start:stop]] = 0
-        scores[:, sequence[start:stop] == 8] = 0
+        scores[~observed] = 0
+        scores[:, unknown] = 0
         return scores
+    if "attention" in run:
+        return calculate_attention_block(models, sequence, start, stop, device)
     length = run.get("inference_length", MULTISCALE_LENGTH)
     crop = run.get("inference_crop", MULTISCALE_CROP)
     codes, _, _ = calculate_multiscale_window(sequence, None, None, start - crop, length)
@@ -1126,11 +1221,27 @@ def calculate_multiscale_block(models, run, sequence, start, stop, device, mask=
     scores[:, unknown] = 0
     return scores
 
-def write_rank_power_scores(source, output_path, alpha, chunk_size=1_000_000):
+@torch.inference_mode()
+def calculate_attention_block(models, sequence, start, stop, device):
+    device = next(models["attention"].parameters()).device
+    codes, _, _ = calculate_multiscale_window(sequence, None, None, start - 61952, 131072)
+    broad = calculate_multiscale_code_table(device)[torch.from_numpy(codes).to(device).long()].T[None]
+    local = broad[:, :, 61440:69632]
+    model = models["attention"]
+    plus = model(local, broad)[0, :stop - start].float().cpu().numpy()
+    minus = model(reverse_complement_multiscale(local), reverse_complement_multiscale(broad))[0].flip(-1)[
+        :stop - start].float().cpu().numpy()
+    values = np.stack((plus, minus))
+    if not np.isfinite(values).all():
+        raise ValueError("non-finite attention prediction")
+    values[:, sequence[start:stop] == 8] = np.nan
+    return values
+
+def write_rank_power_scores(source, output_path, alpha, chunk_size=1_000_000, score_step=1):
     rates = np.load(source, mmap_mode="r", allow_pickle=False)
     count = len(rates)
     sorted_path = output_path.with_suffix(".sorted.npy")
-    sorted_rates = np.lib.format.open_memmap(sorted_path, mode="w+", dtype=np.float32, shape=(count,))
+    sorted_rates = np.lib.format.open_memmap(sorted_path, mode="w+", dtype=rates.dtype, shape=(count,))
     valid_count = 0
     for start in range(0, count, chunk_size):
         values = rates[start:start + chunk_size]
@@ -1147,6 +1258,7 @@ def write_rank_power_scores(source, output_path, alpha, chunk_size=1_000_000):
             right = np.searchsorted(sorted_rates, values[valid], side="right")
             midrank = valid_count - right + (right - left + 1) / 2
             scores[valid] = np.rint(SCORE_SCALE * np.power(midrank, -alpha)).astype(np.int32)
+            scores[valid] = calculate_score_bins(scores[valid], score_step)
         return start, scores
     workers = min(4, os.cpu_count() or 1)
     with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -1165,11 +1277,12 @@ def calculate_block_scores(models, run, sequence, start, stop, device, cache, ma
     scores = calculate_dogfish_block(models, sequence, start, stop, device)
     activity = predict_cage(*models["borzoi"], sequence, start, stop, cache)
     scores = np.rint(np.sqrt(scores / SCORE_SCALE * activity) * SCORE_SCALE).astype(np.int32)
-    return calculate_dogfish_blend(scores, calculate_multiscale_block(models, run, sequence, start, stop, device))
+    blended = calculate_dogfish_blend(scores, calculate_multiscale_block(models, run, sequence, start, stop, device))
+    return calculate_score_bins(blended, run.get("score_step", 1))
 
 # Prediction output and resume cache
 def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=False):
-    device = next(models["multiscale"].parameters()).device
+    device = next(models["attention" if "attention" in run else "multiscale"].parameters()).device
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cache = output_path.with_suffix(".blocks")
     cache.mkdir(exist_ok=True)
@@ -1192,6 +1305,7 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
         stamp.write_text(identity)
     count = sum(b - a for _, a, b, _ in rows)
     rank_power = run.get("rank_power")
+    raw_rates = run.get("raw_rates", False)
     partial = output_path.with_suffix(".rates.npy" if rank_power else ".partial.npy")
     output = np.lib.format.open_memmap(partial, mode="w+", dtype=np.float32 if rank_power else np.int32,
                                        shape=(count,))
@@ -1205,7 +1319,8 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
             raise ValueError(f"invalid template interval: {chrom}:{start}-{stop}:{strand}")
         if masks:
             masks[chrom][int(strand == "-"), start:stop] = True
-        for a in range(start // block_size * block_size, stop, block_size):
+        shift = run.get("grid_shift", 0)
+        for a in range((start + shift) // block_size * block_size - shift, stop, block_size):
             lo, hi = max(start, a), min(stop, a + block_size)
             blocks.setdefault((chrom, a), []).append((offset, int(strand == "-"), lo - a, hi - a))
             offset += hi - lo
@@ -1245,13 +1360,63 @@ def write_fusion(sequences, rows, models, run, output_path, ignore_script_hash=F
             torch.mps.empty_cache()
     output.flush()
     del output
-    if rank_power:
+    if rank_power and not raw_rates:
         finished = output_path.with_suffix(".partial.npy")
-        write_rank_power_scores(partial, finished, rank_power)
+        write_rank_power_scores(partial, finished, rank_power, score_step=run.get("score_step", 1))
         finished.replace(output_path)
         partial.unlink()
     else:
         partial.replace(output_path)
+    return count
+
+def calculate_moth_blend(tree, profile, attention):
+    base = calculate_score_bins(np.rint((tree.astype(np.float64) + profile) / 2).astype(np.int32), 10)
+    return (np.rint((0.95 * base.astype(np.float64) + 0.05 * attention) / 10) * 10).astype(np.int32)
+
+def write_moth_predictions(sequences, rows, models, run, output_path, ignore_script_hash=False):
+    paths = {name: output_path.with_name(f"{output_path.stem}.{name}.npy")
+             for name in ("tree", "grid0", "grid2048", "two-grid-rates", "two-grid-rank", "attention")}
+    tree_run = {key: value for key, value in run.items() if key not in ("wide_multiscale", "wide_profile", "attention")}
+    tree_run["score_step"] = 1
+    write_fusion(sequences, rows, models, tree_run, paths["tree"], ignore_script_hash)
+    wide_run = {"species": "moth", "version": run["version"], "multiscale": run["wide_multiscale"],
+                "profile": run["wide_profile"], "rank_power": run["rank_power"], "raw_rates": True}
+    wide_models = {"multiscale": models["wide_profile"], "table": models["table"]}
+    for shift, name in ((0, "grid0"), (2048, "grid2048")):
+        write_fusion(sequences, rows, wide_models, {**wide_run, "grid_shift": shift}, paths[name],
+                     ignore_script_hash)
+    original = np.load(paths["grid0"], mmap_mode="r", allow_pickle=False)
+    shifted = np.load(paths["grid2048"], mmap_mode="r", allow_pickle=False)
+    if original.shape != shifted.shape:
+        raise ValueError("moth inference grids differ")
+    count = len(original)
+    averaged = np.lib.format.open_memmap(paths["two-grid-rates"], mode="w+", dtype=np.float64, shape=(count,))
+    for start in range(0, count, 1_000_000):
+        first, second = original[start:start + 1_000_000], shifted[start:start + 1_000_000]
+        if not np.array_equal(np.isfinite(first), np.isfinite(second)):
+            raise ValueError("moth inference grids cover different positions")
+        averaged[start:start + len(first)] = (first.astype(np.float64) + second.astype(np.float64)) / 2
+    averaged.flush()
+    del averaged, original, shifted
+    write_rank_power_scores(paths["two-grid-rates"], paths["two-grid-rank"], run["rank_power"])
+    attention_run = {"species": "moth", "version": run["version"], "attention": run["attention"],
+                     "rank_power": run["rank_power"]}
+    write_fusion(sequences, rows, models, attention_run, paths["attention"], ignore_script_hash)
+    tree = np.load(paths["tree"], mmap_mode="r", allow_pickle=False)
+    profile = np.load(paths["two-grid-rank"], mmap_mode="r", allow_pickle=False)
+    attention = np.load(paths["attention"], mmap_mode="r", allow_pickle=False)
+    if tree.shape != profile.shape or tree.shape != attention.shape:
+        raise ValueError("moth blend sources differ")
+    partial = output_path.with_suffix(".partial.npy")
+    output = np.lib.format.open_memmap(partial, mode="w+", dtype=np.int32, shape=(count,))
+    for start in range(0, count, 1_000_000):
+        end = min(start + 1_000_000, count)
+        output[start:end] = calculate_moth_blend(tree[start:end], profile[start:end], attention[start:end])
+    output.flush()
+    del output, tree, profile, attention
+    partial.replace(output_path)
+    for path in paths.values():
+        path.unlink()
     return count
 
 # Model loading for the current species run
@@ -1266,6 +1431,33 @@ def load_run_models(run, assembly, device):
         tree_path = PROJECT_DIR / "data/checkpoints" / run["regional_tree"]
         models["regional_tree"] = joblib.load(tree_path)
         print_success(f"Found checkpoint: {tree_path}")
+    for key in ("wide_multiscale", "wide_profile"):
+        if key in run:
+            wide_path = PROJECT_DIR / "data/checkpoints" / run[key]
+            saved = torch.load(wide_path, map_location="cpu", weights_only=True)
+            wide = create_multiscale_model(key == "wide_profile", wide=True)
+            wide.load_state_dict(saved["state_dict"], strict=True)
+            models[key] = wide.to(device).eval()
+            print_success(f"Found checkpoint: {wide_path}")
+    if "attention" in run:
+        path = PROJECT_DIR / "data/checkpoints" / run["attention"]
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        model = SinusoidalAttentionCNN()
+        model.load_state_dict(saved["state_dict"], strict=True)
+        attention_device = calculate_multiscale_device(attention=True)
+        if attention_device == "mps":
+            cpu = {"attention": model.eval(), "table": calculate_multiscale_code_table("cpu")}
+            sequence = np.tile(np.arange(9, dtype=np.uint8), 15000)
+            reference = calculate_attention_block(cpu, sequence, 0, 7168, torch.device("cpu"))
+            accelerated = {"attention": copy.deepcopy(model).to("mps").eval(),
+                           "table": calculate_multiscale_code_table("mps")}
+            values = calculate_attention_block(accelerated, sequence, 0, 7168, torch.device("mps"))
+            drift = float(np.nanmax(np.abs(reference - values)))
+            if drift > 0.0002:
+                attention_device = "cpu"
+            print(f"Attention CPU/MPS drift {drift:.6f}; using {attention_device}.", flush=True)
+        models["attention"] = model.to(attention_device).eval()
+        print_success(f"Found checkpoint: {path}")
     if "dnabert" in run:
         models.update(load_fusion(run, assembly, device))
     if run.get("borzoi"):
@@ -1285,7 +1477,8 @@ def run_model(dataset, output_path, ignore_script_hash=False):
         train = {c for c, a, b, s in read_bed_rows(train_bed)}
         if train & {c for c, a, b, s in rows}:
             raise ValueError("training and test contigs overlap")
-    device = (calculate_multiscale_device(run.get("inference_length", MULTISCALE_LENGTH), "profile" in run)
+    device = (calculate_multiscale_device(run.get("inference_length", MULTISCALE_LENGTH), "profile" in run,
+                                          "wide_profile" in run)
               if "dnabert" not in run else
               "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
     print(f"{species} ({assembly}): Using {device}.", flush=True)
@@ -1298,7 +1491,7 @@ def run_model(dataset, output_path, ignore_script_hash=False):
     if models is None:
         prepare_checkpoints(run, assembly, sequences, participants, device)
         models = load_run_models(run, assembly, device)
-    if run["species"] in ("bug", "dogfish") and device == "mps":
+    if run["species"] in ("bug", "dogfish") and not run.get("profile") and device == "mps":
         drift = calculate_multiscale_device_drift(models["multiscale"], models["table"],
                                                   sequences[rows[0][0]], run.get("inference_length", MULTISCALE_LENGTH))
         if drift > 0.0002:
@@ -1315,6 +1508,19 @@ def run_model(dataset, output_path, ignore_script_hash=False):
         if drift > 0.0002:
             raise ValueError(f"profile CPU/MPS log-rate drift: {drift}")
         print(f"{species}: Profile CPU/MPS log-rate drift {drift:.6f}.", flush=True)
+        if "wide_profile" in run:
+            wide_drift = calculate_profile_device_drift(models["wide_profile"], models["table"], None,
+                                                        sequences[chrom], mask, device)
+            if wide_drift > 0.0002:
+                raise ValueError(f"wide profile CPU/MPS log-rate drift: {wide_drift}")
+            print(f"{species}: Wide profile CPU/MPS log-rate drift {wide_drift:.6f}.", flush=True)
+            wide_cnn_drift = calculate_multiscale_device_drift(models["wide_multiscale"], models["table"],
+                                                               sequences[chrom])
+            if wide_cnn_drift > 0.0002:
+                raise ValueError(f"wide CNN CPU/MPS log-rate drift: {wide_cnn_drift}")
+            print(f"{species}: Wide CNN CPU/MPS log-rate drift {wide_cnn_drift:.6f}.", flush=True)
+    if "wide_profile" in run:
+        return write_moth_predictions(sequences, rows, models, run, output_path, ignore_script_hash)
     return write_fusion(sequences, rows, models, run, output_path, ignore_script_hash)
 
 def get_dataset(data_root, assembly, inference=False):
