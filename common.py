@@ -25,11 +25,10 @@ PROFILE_RUNS = {
     },
     "cgigas_uk_roslin_v1": {
         "species": "oyster",
-        "version": 5,
-        "multiscale": "oyster-v5-multiscale.pt",
-        "profile": "oyster-v5-hierarchical-profile.pt",
+        "version": 4,
+        "multiscale": "oyster-v4-multiscale.pt",
+        "profile": "oyster-v4-hierarchical-profile.pt",
         "rank_power": 0.6,
-        "score_step": 10,
     },
     "ilPloInte3.2": {
         "species": "moth",
